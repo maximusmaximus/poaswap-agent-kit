@@ -17,11 +17,14 @@ Prefix all Python commands with `{{PY_BIN}} {{REPO_DIR}}/bin/`.
 - Inspect/v1.1.25+: `check --offer <id> --card`, `offer-status --offer-id <id> --card`, `maker --agent <poa1> --card`, `candles --pair <P> --interval 1h --card`, `fills --card`, `timings --card`, `incidents --card`, `market-alert-now --card`, `pending-batch`, `limits`.
 - Zero-day live `poaswap.io` access (see auto-synced `references/LIVE_UPSTREAM.md` & `references/UPSTREAM_POASWAP_PROTOCOL.md`): `mcp-tools`, `mcp-call --tool <name> --args-json '{}'`, `api-get --path /<route> [--params-json '{}']`.
 
-## 2. Batch Self-Custody Operations (`poaswap_exec.py` — 1-Tap Approval!)
+## 2. Self-Custody Buy POA & Batch Operations (`poaswap_exec.py` — 1-Tap Approval!)
+- **Buy POA (self-custody receipt-first, up to 2 open at once):** `poaswap_exec.py sc-swap-take --auto --count 2 --dry-run --notify` (or `--offer <64hex>`). Auto-checks Solana durable-nonce slots (stages one-time refundable `nonce-init` button if missing), signs offline without broadcasting, registers `coord-req` `/api/swap-intent`, and enrolls in `poaswap_watch.py` auto-polling!
+- **Check active buys / poll receipts:** `poaswap_exec.py sc-takes-status --poll --card`.
+- **Complete verified receipt (Stage 2):** tap `✅ Complete Swap Take` -> `poaswap_exec.py confirm-pending --op sc_take_complete --notify` (or `sc-take-complete --dry-run --notify`).
 - **Cancel all expired offers:** `poaswap_exec.py sc-cancels-batch --auto-expired --dry-run --notify` (add `--offline-verify` only if `minepoa.com /api/submit?dry=1` times out; `--wallets k02,k03` optional).
 - **Create batch offers:** `poaswap_exec.py sc-offers-batch --plan-file <csv> --max-poa <cap> --dry-run --notify`.
 - **Update batch chain links:** `poaswap_exec.py sc-chains-batch --plan-file <csv> --dry-run --notify`.
-- **On `✅ Approve Batch` (ONE call!):** `poaswap_exec.py confirm-pending --notify`.
+- **On `✅ Approve Batch` / `✅ Approve Swap` / `✅ Approve Crypto Tx` / `🔑 Approve Key Action` (ONE call!):** `poaswap_exec.py confirm-pending --notify`.
 
 ## 3. Single Hosted / Self-Custody Swaps, Intents & Emblem (`poaswap_exec.py`)
 Always run `--dry-run --notify` -> wait for button tap -> `--confirm <psw1_...> --notify`:

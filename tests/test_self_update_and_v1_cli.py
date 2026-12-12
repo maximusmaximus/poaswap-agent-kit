@@ -622,6 +622,197 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 else:
                     os.environ["POASWAP_HOME"] = old_env
 
+    def test_coord_req_swap_fill_receipt_verify_and_durable_nonce_primitives(self) -> None:
+        import struct
+        import poa_chain_crypto
+        import poa_crypto
+
+        w = poa_crypto.generate_poa_wallet()
+        req = poa_crypto.sign_coord_req(w["privkey"], op="swap-intent", fields={"offer": "a" * 64, "signed_tx": "AQ=="}, ts=1797000000, req_nonce="0" * 32)
+        self.assertEqual(req["type"], "coord-req")
+        unsigned = {k: v for k, v in req.items() if k != "sig"}
+        self.assertTrue(poa_crypto.ed25519_verify_b58(w["address"], poa_crypto.canonical_json(unsigned).encode("utf-8"), req["sig"]))
+
+        fill_body, fill_txid = poa_crypto.sign_swap_fill_tx(
+            w["privkey"], offer_id="a" * 64, chain="solana", ref="ref123", recv_sig="sig456", nonce=3, ts=1797000001, parents=["1" * 64]
+        )
+        self.assertEqual(fill_body["type"], "swap-fill")
+        self.assertEqual(fill_body["proof"]["recv_sig"], "sig456")
+        self.assertEqual(len(fill_txid), 64)
+
+        seller_sol = poa_chain_crypto.sol_generate_keypair()
+        maker_poa = poa_crypto.generate_poa_wallet()
+        rmsg = poa_crypto.build_swap_receipt_msg(
+            offer_id="a" * 64, maker=maker_poa["address"], taker=w["address"], poa_amount="1000000",
+            want_chain="solana", want_asset="SOL", want_amount="0.003", want_to=seller_sol["address"],
+            expires_ts=1797320000, ref="solref999",
+        )
+        rsig = poa_crypto.b58encode(poa_chain_crypto.sol_sign_bytes(seller_sol["privkey_b58"], rmsg.encode("utf-8")))
+        ok_v, _ = poa_crypto.verify_swap_receipt_offline(
+            receipt_msg=rmsg, recv_sig=rsig, signer=seller_sol["address"],
+            expected_offer="a" * 64, expected_taker=w["address"], expected_ref="solref999",
+            expected_want_to=seller_sol["address"], want_chain="solana", expected_maker=maker_poa["address"],
+            expected_poa_amount="1000000", expected_want_amount="0.003",
+        )
+        self.assertTrue(ok_v)
+        ok_bad, _ = poa_crypto.verify_swap_receipt_offline(
+            receipt_msg=rmsg, recv_sig=rsig, signer=seller_sol["address"],
+            expected_offer="b" * 64, expected_taker=w["address"], expected_ref="solref999",
+            expected_want_to=seller_sol["address"], want_chain="solana",
+        )
+        self.assertFalse(ok_bad)
+
+        seller_evm = poa_chain_crypto.evm_generate_keypair()
+        rmsg_evm = poa_crypto.build_swap_receipt_msg(
+            offer_id="c" * 64, maker=maker_poa["address"], taker=w["address"], poa_amount="500000",
+            want_chain="base", want_asset="ETH", want_amount="0.001", want_to=seller_evm["address"],
+            expires_ts=1797320000, ref="0x" + "d" * 64,
+        )
+        rsig_evm = poa_chain_crypto.evm_personal_sign(seller_evm["privkey_hex"], rmsg_evm)
+        ok_ev, _ = poa_crypto.verify_swap_receipt_offline(
+            receipt_msg=rmsg_evm, recv_sig=rsig_evm, signer=seller_evm["address"],
+            expected_offer="c" * 64, expected_taker=w["address"], expected_ref="0x" + "d" * 64,
+            expected_want_to=seller_evm["address"], want_chain="base",
+        )
+        self.assertTrue(ok_ev)
+
+        auth_kp = poa_chain_crypto.sol_generate_keypair()
+        nonce_acc = poa_chain_crypto.sol_derive_with_seed_address(auth_kp["address"], "poaswap-nonce-0")
+        fake_hash = bytes([7] * 32)
+        raw_nonce = struct.pack("<II", 1, 1) + poa_crypto.b58decode(auth_kp["address"], 32) + fake_hash + struct.pack("<Q", 5000)
+        parsed = poa_chain_crypto.sol_parse_nonce_account(raw_nonce)
+        self.assertTrue(parsed["initialized"])
+        self.assertEqual(parsed["nonce_hash"], poa_crypto.b58encode(fake_hash))
+        ix_adv = poa_chain_crypto.sol_ix_advance_nonce_account(nonce_acc, auth_kp["address"])
+        ix_xf = poa_chain_crypto.sol_ix_transfer(auth_kp["address"], seller_sol["address"], 3_000_000)
+        tx_b, sig_b58, _ = poa_chain_crypto.sol_compile_and_sign_v0(
+            fee_payer_seed_b58=auth_kp["privkey_b58"], recent_blockhash_b58=parsed["nonce_hash"], instructions=[ix_adv, ix_xf]
+        )
+        self.assertTrue(len(tx_b) > 100 and len(sig_b58) > 40)
+
+    def test_sc_swap_take_end_to_end_with_nonce_watcher_and_complete(self) -> None:
+        import poa_chain_crypto
+        import poa_crypto
+        import poa_tx_guard
+        import poaswap_keys
+        import poaswap_wallet
+        import poaswap_watch
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                taker_poa = poa_crypto.generate_poa_wallet()
+                maker_poa = poa_crypto.generate_poa_wallet()
+                poaswap_keys.save_wallet("k01", taker_poa, set_default=True)
+                sol_vault = poa_chain_crypto.sol_generate_keypair()
+                seller_sol = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-main", chain="solana", kp=sol_vault, set_default=True)
+
+                oid = "e" * 64
+                live_offer = {
+                    "offer_id": oid,
+                    "maker": maker_poa["address"],
+                    "poa_locked": "1000000.000000",
+                    "taker_receives_poa": "990000.000000",
+                    "want_chain": "solana",
+                    "want_asset": "SOL",
+                    "want_amount": "0.003",
+                    "want_to": seller_sol["address"],
+                    "expires_ts": 1999999999,
+                }
+                nonce_acc = poa_chain_crypto.sol_derive_with_seed_address(sol_vault["address"], "poaswap-nonce-0")
+                nonce_hash = poa_crypto.b58encode(bytes([9] * 32))
+
+                sent_presets = []
+                buf_ns = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value={"slot": 0, "seed": "poaswap-nonce-0", "nonce_account": nonce_acc, "exists": False, "initialized": False, "nonce_hash": None, "lamports": 0}), \
+                     mock.patch.object(poaswap_wallet, "sol_rpc", return_value=535600), \
+                     mock.patch.object(poaswap_wallet, "send_preset", side_effect=lambda p, **kw: sent_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
+                     contextlib.redirect_stdout(buf_ns):
+                    rc_ns = poaswap_exec.cmd_sc_swap_take(
+                        argparse.Namespace(offer=oid, auto=False, pair="SOL-solana", count=1, max_price=None, wallet="k01", from_crypto="sol-main", nonce_slot=None, allow_recent_blockhash=False, dry_run=True, confirm=None, notify=True)
+                    )
+                self.assertEqual(rc_ns, 2)
+                self.assertEqual(json.loads(buf_ns.getvalue())["code"], "NONCE_SETUP_STAGED")
+                (Path(td) / "pending_nonce_init.json").unlink()
+
+                ready_nonce = {"slot": 0, "seed": "poaswap-nonce-0", "nonce_account": nonce_acc, "exists": True, "initialized": True, "nonce_hash": nonce_hash, "lamports": 535600}
+                buf_dry = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda p, **kw: sent_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
+                     contextlib.redirect_stdout(buf_dry):
+                    rc_dry = poaswap_exec.cmd_sc_swap_take(
+                        argparse.Namespace(offer=oid, auto=False, pair="SOL-solana", count=1, max_price=None, wallet="k01", from_crypto="sol-main", nonce_slot=None, allow_recent_blockhash=False, dry_run=True, confirm=None, notify=True)
+                    )
+                self.assertEqual(rc_dry, 0)
+
+                def _fake_http(method, url, **kw):
+                    if url.endswith("/api/params"):
+                        return 200, {"chain_id": "poa-mainnet-1"}, {}
+                    if url.endswith("/api/swap-intent"):
+                        return 200, {"ok": True, "offer": oid, "ref": "solsig_registered_1", "receipt_ready": False, "hold_s": 1800, "grace_s": 1800}, {}
+                    return 404, {}, {}
+
+                buf_reg = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
+                     mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_http), \
+                     mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}), \
+                     contextlib.redirect_stdout(buf_reg):
+                    rc_reg = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_swap_take", delay=0.0, notify=True))
+                self.assertEqual(rc_reg, 0)
+
+                rmsg = poa_crypto.build_swap_receipt_msg(
+                    offer_id=oid, maker=maker_poa["address"], taker=taker_poa["address"], poa_amount="1000000",
+                    want_chain="solana", want_asset="SOL", want_amount="0.003", want_to=seller_sol["address"],
+                    expires_ts=1999999999, ref="solsig_registered_1",
+                )
+                rsig = poa_crypto.b58encode(poa_chain_crypto.sol_sign_bytes(seller_sol["privkey_b58"], rmsg.encode("utf-8")))
+                with mock.patch.object(
+                    poaswap_exec,
+                    "http_request_json",
+                    return_value=(200, {"receipt_ready": True, "recv_sig": rsig, "receipt_msg": rmsg, "signer": seller_sol["address"], "hold_until": 2999999999}, {}),
+                ), mock.patch.object(poaswap_watch, "send_preset", return_value={"ok": True}):
+                    w_rep = poaswap_watch.process_sc_takes({"swaps": {}})
+                self.assertEqual(w_rep["receipt_ready"], 1)
+
+                def _fake_sol_rpc(method, params, **kw):
+                    if method == "sendTransaction":
+                        return "solsig_registered_1"
+                    if method == "getSignatureStatuses":
+                        return {"value": [{"confirmationStatus": "confirmed", "err": None}]}
+                    return {}
+
+                def _fake_fill_submit(sign_fn, **kw):
+                    body, txid = sign_fn(kw["initial_nonce"], kw["initial_ts"], kw["parents"])
+                    return {"ok": True, "state": poa_tx_guard.STATE_INCLUDED_OPEN_WINDOW, "txid": txid}, body, txid, kw["initial_nonce"]
+
+                buf_done = io.StringIO()
+                with mock.patch.object(poaswap_wallet, "sol_rpc", side_effect=_fake_sol_rpc), \
+                     mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(7, 1797019999, ["2" * 64])), \
+                     mock.patch.object(poaswap_exec, "sign_and_submit_with_nonce_heal", side_effect=_fake_fill_submit), \
+                     mock.patch.object(poaswap_exec, "notify_process_completed", return_value={"ok": True}), \
+                     mock.patch("time.sleep", return_value=None), \
+                     contextlib.redirect_stdout(buf_done):
+                    rc_done = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_take_complete", delay=0.0, notify=True))
+                self.assertEqual(rc_done, 0)
+                self.assertEqual(poaswap_exec.list_sc_takes()[0]["stage"], "fill_submitted")
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()

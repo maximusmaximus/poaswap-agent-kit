@@ -1198,7 +1198,7 @@ def cmd_v1_extras(args: argparse.Namespace) -> int:
         now_s = int(time.time())
         items = []
         pruned = 0
-        for p in sorted(sd.glob("pending_*batch*.json")):
+        for p in sorted(sd.glob("pending_*.json")):
             try:
                 doc = json.loads(p.read_text(encoding="utf-8"))
                 if not isinstance(doc, dict):

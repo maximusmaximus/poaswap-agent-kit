@@ -64,10 +64,15 @@ Destinations (`--to`) accept **raw addresses**, **wallet aliases**, **human labe
 
 ---
 
-## 3. POASwap Coordinated Signing & Chain-Ownership Proofs
+## 3. POASwap Durable Nonces, Coordinated Signing & Chain-Ownership Proofs
 
 ```bash
-# Sign SOL buy-leg WITHOUT broadcasting (for coordinated receipt-before-broadcast POASwap swap-intent!)
+# Inspect or initialize 1..2 Solana durable nonce slots (one-time ~0.00054 SOL refundable rent/slot so POA buy txs never expire!)
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_wallet.py nonce-status --alias sol-main --card
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_wallet.py nonce-init --alias sol-main --slots 2 --dry-run --notify
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_wallet.py nonce-withdraw --alias sol-main --slot 0 --dry-run --notify
+
+# Sign SOL buy-leg WITHOUT broadcasting (prefer `poaswap_exec.py sc-swap-take` for full coordinated POA buys!)
 {{PY_BIN}} {{REPO_DIR}}/bin/poaswap_wallet.py sign-swap-sol --from sol-main --to <seller_sol> --amount 0.03 --dry-run --notify
 
 # Sign exact `poa-owns:<poa1_address>` proof (Ed25519 for Solana or EIP-191 for Base/ETH) for minepoa chains-update

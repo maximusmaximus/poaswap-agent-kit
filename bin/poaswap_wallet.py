@@ -33,6 +33,8 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from poa_chain_crypto import (
     EVM_CHAINS,
+    SOL_NONCE_ACCOUNT_SPACE,
+    SOL_SYSTEM_PROGRAM,
     SOL_USDC_MINT,
     evm_address_from_privkey,
     evm_checksum_address,
@@ -42,11 +44,17 @@ from poa_chain_crypto import (
     evm_sign_eip1559_tx,
     sol_associated_token_address,
     sol_compile_and_sign_v0,
+    sol_derive_with_seed_address,
     sol_generate_keypair,
+    sol_ix_advance_nonce_account,
+    sol_ix_create_account_with_seed,
     sol_ix_create_ata_idempotent,
+    sol_ix_initialize_nonce_account,
     sol_ix_spl_transfer_checked,
     sol_ix_transfer,
+    sol_ix_withdraw_nonce_account,
     sol_keypair_from_secret,
+    sol_parse_nonce_account,
     sol_sign_bytes,
 )
 from poa_confirm import canonical_binding, get_state_dir, mint_token, verify_and_consume
@@ -60,6 +68,11 @@ from poaswap_notify import (
 )
 
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
+SOLANA_RPC_FALLBACKS = [
+    u.strip()
+    for u in (os.environ.get("SOLANA_RPC_FALLBACKS") or "https://solana-rpc.publicnode.com").split(",")
+    if u.strip()
+]
 BASE_RPC_URL = os.environ.get("BASE_RPC_URL", EVM_CHAINS["base"]["rpc"])
 ETH_RPC_URL = os.environ.get("ETH_RPC_URL", EVM_CHAINS["ethereum"]["rpc"])
 ALIAS_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$")
@@ -270,16 +283,132 @@ def resolve_crypto_recipient(target: str, *, chain: str, state_dir: Optional[Pat
 # ── RPC Helpers (Solana + EVM Base/Ethereum) ─────────────────────────────────
 
 
-def sol_rpc(method: str, params: List[Any], *, rpc_url: str = SOLANA_RPC_URL) -> Any:
-    code, resp, _ = http_request_json(
-        "POST",
-        rpc_url,
-        body={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        timeout=15.0,
+def sol_rpc(method: str, params: List[Any], *, rpc_url: Optional[str] = None) -> Any:
+    urls = [rpc_url] if rpc_url else [SOLANA_RPC_URL] + [u for u in SOLANA_RPC_FALLBACKS if u != SOLANA_RPC_URL]
+    last_err = ""
+    for attempt in range(2):
+        for url in urls:
+            code, resp, _ = http_request_json(
+                "POST",
+                url,
+                body={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                timeout=15.0,
+            )
+            if code == 200 and isinstance(resp, dict) and "error" not in resp:
+                return resp.get("result")
+            last_err = f"HTTP {code}: {redact_secrets(str(resp)[:200])}"
+            if code in (429, 502, 503, 504) or code == 0:
+                continue
+            # Non-retryable RPC error (e.g. invalid params / preflight failure)
+            raise RuntimeError(f"Solana RPC {method} error ({last_err})")
+        if attempt == 0:
+            time.sleep(0.5)
+    raise RuntimeError(f"Solana RPC {method} error ({last_err})")
+
+
+def sol_durable_nonce_address(owner_b58: str, slot: int = 0) -> Tuple[str, str]:
+    """Return `(seed, deterministic_nonce_account_b58)` for a wallet's durable nonce slot."""
+    s = int(slot)
+    if s < 0 or s > 9:
+        raise ValueError("Durable nonce slot must be 0..9")
+    seed = f"poaswap-nonce-{s}"
+    return seed, sol_derive_with_seed_address(owner_b58, seed, owner=SOL_SYSTEM_PROGRAM)
+
+
+def sol_fetch_durable_nonce(owner_b58: str, slot: int = 0) -> Dict[str, Any]:
+    """Inspect on-chain Solana durable nonce account state for `(owner_b58, slot)`."""
+    seed, nonce_acc = sol_durable_nonce_address(owner_b58, slot)
+    info = (sol_rpc("getAccountInfo", [nonce_acc, {"encoding": "base64", "commitment": "confirmed"}]) or {}).get("value")
+    if not isinstance(info, dict):
+        return {"slot": int(slot), "seed": seed, "nonce_account": nonce_acc, "exists": False, "initialized": False, "nonce_hash": None, "lamports": 0}
+    data_field = info.get("data")
+    raw_b64 = data_field[0] if isinstance(data_field, list) and data_field else (data_field if isinstance(data_field, str) else "")
+    raw = base64.b64decode(raw_b64) if raw_b64 else b""
+    parsed = sol_parse_nonce_account(raw) if len(raw) >= SOL_NONCE_ACCOUNT_SPACE else {"initialized": False, "nonce_hash": None, "authority": None}
+    return {
+        "slot": int(slot),
+        "seed": seed,
+        "nonce_account": nonce_acc,
+        "exists": True,
+        "initialized": bool(parsed.get("initialized")) and parsed.get("authority") == owner_b58,
+        "authority": parsed.get("authority"),
+        "nonce_hash": parsed.get("nonce_hash"),
+        "lamports": int(info.get("lamports") or 0),
+    }
+
+
+def sol_sign_durable_transfer(
+    doc: Dict[str, Any],
+    to_addr: str,
+    lamports: int,
+    *,
+    slot: int = 0,
+    allow_recent_blockhash: bool = False,
+) -> Tuple[bytes, str, Dict[str, Any]]:
+    """
+    Build & sign a Solana SOL payment WITHOUT broadcasting.
+    Uses a Solana durable nonce account by default so the signed tx never expires while waiting
+    for a POASwap maker's release receipt (`[AdvanceNonceAccount, SystemProgram::Transfer]`).
+    """
+    payer = str(doc["address"])
+    ix_xfer = sol_ix_transfer(payer, to_addr, int(lamports))
+    ninfo = sol_fetch_durable_nonce(payer, slot=slot)
+    if ninfo.get("initialized") and ninfo.get("nonce_hash"):
+        ix_adv = sol_ix_advance_nonce_account(ninfo["nonce_account"], payer)
+        raw_tx, sig_b58, _ = sol_compile_and_sign_v0(
+            fee_payer_seed_b58=doc["privkey_b58"],
+            recent_blockhash_b58=str(ninfo["nonce_hash"]),
+            instructions=[ix_adv, ix_xfer],
+        )
+        return raw_tx, sig_b58, {"durable_nonce": True, "slot": int(slot), "nonce_account": ninfo["nonce_account"], "nonce_hash": ninfo["nonce_hash"]}
+    if not allow_recent_blockhash:
+        raise RuntimeError(f"NONCE_ACCOUNT_REQUIRED: Durable nonce slot {slot} ({ninfo['nonce_account']}) is not initialized on Solana yet.")
+    bh = (sol_rpc("getLatestBlockhash", [{"commitment": "finalized"}]).get("value") or {}).get("blockhash")
+    raw_tx, sig_b58, _ = sol_compile_and_sign_v0(
+        fee_payer_seed_b58=doc["privkey_b58"],
+        recent_blockhash_b58=str(bh),
+        instructions=[ix_xfer],
     )
-    if code != 200 or not isinstance(resp, dict) or "error" in resp:
-        raise RuntimeError(f"Solana RPC {method} error (HTTP {code}): {redact_secrets(str(resp)[:200])}")
-    return resp.get("result")
+    return raw_tx, sig_b58, {"durable_nonce": False, "slot": None, "nonce_account": None, "blockhash": bh}
+
+
+def fetch_sol_balances_batch(addresses: List[str]) -> Dict[str, Dict[str, Any]]:
+    """Fetch SOL + USDC balances for up to 100 Solana wallets in 2 batch `getMultipleAccounts` RPC calls."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not addresses:
+        return out
+    for i in range(0, len(addresses), 90):
+        chunk = addresses[i : i + 90]
+        res_sol = (sol_rpc("getMultipleAccounts", [chunk, {"encoding": "base64", "commitment": "confirmed"}]) or {}).get("value") or []
+        atas = [sol_associated_token_address(a, SOL_USDC_MINT) for a in chunk]
+        try:
+            res_usdc = (sol_rpc("getMultipleAccounts", [atas, {"encoding": "base64", "commitment": "confirmed"}]) or {}).get("value") or []
+        except Exception:
+            res_usdc = [None] * len(chunk)
+        for idx_a, addr in enumerate(chunk):
+            v_sol = res_sol[idx_a] if idx_a < len(res_sol) else None
+            lamports = int(v_sol.get("lamports", 0)) if isinstance(v_sol, dict) else 0
+            usdc_ui = 0.0
+            v_u = res_usdc[idx_a] if idx_a < len(res_usdc) else None
+            if isinstance(v_u, dict):
+                df = v_u.get("data")
+                b64 = df[0] if isinstance(df, list) and df else (df if isinstance(df, str) else "")
+                try:
+                    raw_u = base64.b64decode(b64)
+                    if len(raw_u) >= 72:
+                        amt_raw = int.from_bytes(raw_u[64:72], "little")
+                        usdc_ui = amt_raw / 1_000_000.0
+                except Exception:
+                    usdc_ui = 0.0
+            out[addr] = {
+                "ok": True,
+                "chain": "solana",
+                "address": addr,
+                "lamports": lamports,
+                "sol": str(Decimal(lamports) / Decimal(10**9)),
+                "usdc": f"{usdc_ui:.6f}".rstrip("0").rstrip(".") if usdc_ui > 0 else "0",
+            }
+    return out
 
 
 def evm_rpc(chain: str, method: str, params: List[Any]) -> Any:
@@ -534,26 +663,58 @@ def cmd_balances(args: argparse.Namespace) -> int:
             targets.append({**meta, "is_default": idx.get("defaults", {}).get(meta.get("chain")) == a})
 
     results: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(6, max(1, len(targets)))) as ex:
-        futs = [
-            (t, ex.submit(fetch_sol_balances if t["chain"] == "solana" else fetch_evm_balances, t["address"]))
-            for t in targets
-        ]
+    sol_targets = [t for t in targets if t["chain"] == "solana"]
+    evm_targets = [t for t in targets if t["chain"] != "solana"]
+
+    sol_map: Dict[str, Dict[str, Any]] = {}
+    if len(sol_targets) > 1:
+        try:
+            sol_map = fetch_sol_balances_batch([t["address"] for t in sol_targets])
+        except Exception:
+            sol_map = {}
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(evm_targets) + (0 if sol_map else len(sol_targets))))) as ex:
+        futs = []
+        for t in targets:
+            if t["chain"] == "solana":
+                if t["address"] in sol_map:
+                    futs.append((t, None))
+                else:
+                    futs.append((t, ex.submit(fetch_sol_balances, t["address"])))
+            else:
+                futs.append((t, ex.submit(fetch_evm_balances, t["address"])))
         for t, f in futs:
-            try:
-                bal = f.result()
-            except Exception as e:
-                bal = {"ok": False, "error": redact_secrets(str(e)[:140])}
+            if f is None:
+                bal = sol_map[t["address"]]
+            else:
+                try:
+                    bal = f.result()
+                except Exception as e:
+                    bal = {"ok": False, "error": redact_secrets(str(e)[:140])}
             results.append({**t, "balances": bal})
 
     if args.card:
-        lines = [f"💳 Agent Crypto Wallet Balances ({len(results)})"]
-        for r in results:
+        # Show defaults and funded wallets first so primary vault is never truncated on mobile!
+        def _rank(r: Dict[str, Any]) -> Tuple[int, int, str]:
+            b = r.get("balances") or {}
+            funded = int(b.get("lamports") or 0) > 0 if r["chain"] == "solana" else any(
+                int((nv or {}).get("wei") or 0) > 0 or str((nv or {}).get("usdc") or "0") != "0"
+                for nv in (b.get("networks") or {}).values()
+            )
+            return (0 if r.get("is_default") else 1, 0 if funded else 1, str(r.get("alias") or ""))
+
+        ordered = sorted(results, key=_rank)
+        lines = [f"💳 Agent Crypto Wallet Balances ({len(ordered)})"]
+        zero_sol_cnt = 0
+        for r in ordered:
             star = " ★" if r["is_default"] else ""
             b = r["balances"]
             if r["chain"] == "solana":
                 sol_s = format_asset_human(b.get("sol", "0")) if b.get("ok") else "err"
                 usdc_s = b.get("usdc", "0") if b.get("ok") else "?"
+                if len(ordered) > 8 and not r.get("is_default") and b.get("ok") and int(b.get("lamports") or 0) == 0 and usdc_s == "0":
+                    zero_sol_cnt += 1
+                    continue
                 lines.append(f"• ◎ {r['label']}{star} ({short_id(r['address'], 6, 4)}): {sol_s} SOL · {usdc_s} USDC")
             else:
                 nets = b.get("networks") or {}
@@ -564,6 +725,8 @@ def cmd_balances(args: argparse.Namespace) -> int:
                 lines.append(f"• Ξ {r['label']}{star} ({short_id(r['address'], 6, 4)}):")
                 lines.append(f"  Base: {b_eth} ETH · {b_usdc} USDC")
                 lines.append(f"  Ethereum: {e_eth} ETH · {e_usdc} USDC")
+        if zero_sol_cnt:
+            lines.append(f"• (+ {zero_sol_cnt} other SOL wallets at 0 SOL)")
         if not results:
             lines.append("• No crypto wallets yet — tap ➕ New Crypto Wallet.")
         print("\n".join(lines))
@@ -840,6 +1003,161 @@ def cmd_send_erc20(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_nonce_status(args: argparse.Namespace) -> int:
+    """Inspect Solana durable-nonce account readiness for self-custody POASwap buys."""
+    alias, doc = load_crypto_wallet(args.alias, chain="solana")
+    count = max(1, min(5, int(getattr(args, "slots", 2) or 2)))
+    slots = [sol_fetch_durable_nonce(doc["address"], slot=i) for i in range(count)]
+    ready = sum(1 for s in slots if s.get("initialized"))
+    if args.card:
+        lines = [f"🔐 Solana Durable Nonce Slots ({doc.get('label') or alias} · {ready}/{count} ready)"]
+        for s in slots:
+            st = "✓ ready" if s.get("initialized") else "not set up"
+            lines.append(f"• Slot {s['slot']}: {short_id(s['nonce_account'], 6, 4)} [{st}]")
+        if ready == 0:
+            lines.append("• One-time setup (~0.00054 SOL refundable rent/slot) keeps buy payments valid while sellers sign.")
+        print("\n".join(lines))
+        return 0
+    print(json.dumps({"ok": True, "alias": alias, "address": doc["address"], "ready": ready, "slots": slots}, indent=2))
+    return 0
+
+
+def cmd_nonce_init(args: argparse.Namespace) -> int:
+    """
+    Create & initialize 1..2 deterministic Solana durable nonce account(s) via CreateAccountWithSeed
+    in a single atomic v0 transaction (requires only the SOL vault key; rent is refundable).
+    """
+    alias, doc = load_crypto_wallet(args.alias, chain="solana")
+    start_slot = max(0, min(9, int(getattr(args, "slot", 0) or 0)))
+    count = max(1, min(2, int(getattr(args, "slots", 1) or 1)))
+    slot_ids = list(range(start_slot, min(10, start_slot + count)))
+    existing = [sol_fetch_durable_nonce(doc["address"], slot=s) for s in slot_ids]
+    needed = [s for s in existing if not s.get("initialized")]
+    if not needed:
+        print(json.dumps({"ok": True, "already_ready": True, "alias": alias, "slots": existing}, indent=2))
+        return 0
+
+    rent_each = int(sol_rpc("getMinimumBalanceForRentExemption", [SOL_NONCE_ACCOUNT_SPACE]))
+    total_lamports = rent_each * len(needed)
+    binding = canonical_binding(
+        op="sol_nonce_init",
+        wallet_alias=alias,
+        actor=doc["address"],
+        target=",".join(s["nonce_account"] for s in needed),
+        amount_micros=total_lamports,
+        params={"slots": [s["slot"] for s in needed], "rent_each": rent_each},
+    )
+
+    if args.dry_run or not args.confirm:
+        bal = fetch_sol_balances(doc["address"])
+        have = int(bal.get("lamports") or 0)
+        ok_bal = have >= total_lamports + 5000
+        tok = mint_token(binding, summary=f"Init {len(needed)} Solana durable nonce slot(s) for {alias}") if ok_bal else None
+        if tok:
+            _atomic_write(
+                get_state_dir() / "pending_nonce_init.json",
+                {
+                    "op": "sol_nonce_init",
+                    "alias": alias,
+                    "slot": start_slot,
+                    "slots": count,
+                    "confirm_token": tok["confirm_token"],
+                    "ready": len(needed),
+                    "expires_at": int(tok["expires_at"]),
+                },
+            )
+        tot_sol = format_asset_human(Decimal(total_lamports) / Decimal(10**9))
+        out = {
+            "ok": ok_bal,
+            "dry_run": True,
+            "alias": alias,
+            "slots_to_init": [s["slot"] for s in needed],
+            "nonce_accounts": [s["nonce_account"] for s in needed],
+            "rent_each_lamports": rent_each,
+            "total_rent_sol": tot_sol,
+            "balance_sol": format_asset_human(bal.get("sol")),
+            "error": None if ok_bal else f"INSUFFICIENT_SOL: need {total_lamports + 5000} lamports, have {have}",
+            "confirm_token": tok["confirm_token"] if tok else None,
+        }
+        print(json.dumps(out, indent=2))
+        if args.notify and ok_bal:
+            send_preset(
+                "confirm-crypto-tx",
+                text=(
+                    f"🔧 One-Time Solana Swap Nonce Setup\n"
+                    f"• Wallet: {doc.get('label') or alias} ({format_asset_human(bal.get('sol'))} SOL)\n"
+                    f"• Slots: {len(needed)} (allows up to {len(needed)} active POA buys at once)\n"
+                    f"• Deposit: ~{tot_sol} SOL refundable rent (+ 0.000005 SOL fee)\n\n"
+                    f"Tap ✅ Approve Crypto Tx to initialize:"
+                ),
+            )
+        return 0 if ok_bal else 2
+
+    ok, code, msg = verify_and_consume(args.confirm, binding)
+    if not ok:
+        print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
+        return 2
+    try:
+        (get_state_dir() / "pending_nonce_init.json").unlink(missing_ok=True)
+    except Exception:
+        pass
+    ixs: List[Dict[str, Any]] = []
+    for s in needed:
+        ixs.append(sol_ix_create_account_with_seed(doc["address"], s["nonce_account"], doc["address"], s["seed"], rent_each, SOL_NONCE_ACCOUNT_SPACE))
+        ixs.append(sol_ix_initialize_nonce_account(s["nonce_account"], doc["address"]))
+    bh = (sol_rpc("getLatestBlockhash", [{"commitment": "confirmed"}]).get("value") or {}).get("blockhash")
+    raw_tx, sig_b58, _ = sol_compile_and_sign_v0(fee_payer_seed_b58=doc["privkey_b58"], recent_blockhash_b58=str(bh), instructions=ixs)
+    sent = sol_rpc("sendTransaction", [base64.b64encode(raw_tx).decode("ascii"), {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"}])
+    # Wait briefly for confirmation so immediate follow-up sc-swap-take sees initialized nonce account
+    confirmed = False
+    for _ in range(15):
+        time.sleep(2.0)
+        st = (sol_rpc("getSignatureStatuses", [[str(sent)], {"searchTransactionHistory": True}]) or {}).get("value") or []
+        if st and isinstance(st[0], dict) and st[0].get("confirmationStatus") in ("confirmed", "finalized"):
+            confirmed = st[0].get("err") is None
+            break
+    url = f"https://solscan.io/tx/{sent}"
+    print(json.dumps({"ok": True, "signature": sent, "confirmed": confirmed, "slots": [s["slot"] for s in needed], "nonce_accounts": [s["nonce_account"] for s in needed], "explorer_url": url}, indent=2))
+    if args.notify:
+        notify_process_completed("Solana Nonce Setup Ready", summary=f"{len(needed)} slot(s) initialized on {doc.get('label') or alias}", receipt=url)
+    return 0
+
+
+def cmd_nonce_withdraw(args: argparse.Namespace) -> int:
+    """Reclaim rent-exempt SOL from an unused Solana durable nonce account back to the vault."""
+    alias, doc = load_crypto_wallet(args.alias, chain="solana")
+    slot = max(0, min(9, int(getattr(args, "slot", 0) or 0)))
+    ninfo = sol_fetch_durable_nonce(doc["address"], slot=slot)
+    if not ninfo.get("exists") or int(ninfo.get("lamports") or 0) <= 0:
+        print(json.dumps({"ok": False, "error": f"Durable nonce slot {slot} does not exist or is empty."}, indent=2))
+        return 2
+    lamports = int(ninfo["lamports"])
+    binding = canonical_binding(
+        op="sol_nonce_withdraw",
+        wallet_alias=alias,
+        actor=doc["address"],
+        target=ninfo["nonce_account"],
+        amount_micros=lamports,
+        params={"slot": slot},
+    )
+    if args.dry_run or not args.confirm:
+        tok = mint_token(binding, summary=f"Reclaim {format_asset_human(Decimal(lamports)/Decimal(10**9))} SOL from nonce slot {slot}")
+        print(json.dumps({"ok": True, "dry_run": True, "slot": slot, "nonce_account": ninfo["nonce_account"], "lamports": lamports, "confirm_token": tok["confirm_token"]}, indent=2))
+        if args.notify:
+            send_preset("confirm-crypto-tx", text=f"♻️ Reclaim Solana Nonce Rent (Slot {slot})\n• Returns {format_asset_human(Decimal(lamports)/Decimal(10**9))} SOL -> {doc.get('label') or alias}")
+        return 0
+    ok, code, msg = verify_and_consume(args.confirm, binding)
+    if not ok:
+        print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
+        return 2
+    bh = (sol_rpc("getLatestBlockhash", [{"commitment": "confirmed"}]).get("value") or {}).get("blockhash")
+    ix = sol_ix_withdraw_nonce_account(ninfo["nonce_account"], doc["address"], doc["address"], lamports)
+    raw_tx, _, _ = sol_compile_and_sign_v0(fee_payer_seed_b58=doc["privkey_b58"], recent_blockhash_b58=str(bh), instructions=[ix])
+    sent = sol_rpc("sendTransaction", [base64.b64encode(raw_tx).decode("ascii"), {"encoding": "base64", "skipPreflight": False}])
+    print(json.dumps({"ok": True, "signature": sent, "reclaimed_lamports": lamports, "explorer_url": f"https://solscan.io/tx/{sent}"}, indent=2))
+    return 0
+
+
 def cmd_sign_swap_sol(args: argparse.Namespace) -> int:
     """Sign a Solana SOL transfer WITHOUT broadcasting (for coordinated receipt-before-broadcast swap-intent)."""
     alias, doc = load_crypto_wallet(args.from_alias, chain="solana")
@@ -1047,6 +1365,26 @@ def main() -> int:
     p_sw.add_argument("--confirm", default=None)
     p_sw.add_argument("--notify", action="store_true")
 
+    p_ns = sub.add_parser("nonce-status", help="Inspect Solana durable nonce slots for self-custody POA buys")
+    p_ns.add_argument("--alias", default=None)
+    p_ns.add_argument("--slots", type=int, default=2)
+    p_ns.add_argument("--card", action="store_true")
+
+    p_ni = sub.add_parser("nonce-init", help="One-time setup of 1..2 Solana durable nonce slots (refundable rent)")
+    p_ni.add_argument("--alias", default=None)
+    p_ni.add_argument("--slot", type=int, default=0)
+    p_ni.add_argument("--slots", type=int, default=2)
+    p_ni.add_argument("--dry-run", action="store_true")
+    p_ni.add_argument("--confirm", default=None)
+    p_ni.add_argument("--notify", action="store_true")
+
+    p_nw = sub.add_parser("nonce-withdraw", help="Reclaim refundable SOL rent from a durable nonce slot")
+    p_nw.add_argument("--alias", default=None)
+    p_nw.add_argument("--slot", type=int, default=0)
+    p_nw.add_argument("--dry-run", action="store_true")
+    p_nw.add_argument("--confirm", default=None)
+    p_nw.add_argument("--notify", action="store_true")
+
     p_po = sub.add_parser("sign-poa-owns", help="Sign poa-owns:<poa1> proof for minepoa chains-update")
     p_po.add_argument("--alias", required=True)
     p_po.add_argument("--poa", required=True)
@@ -1087,6 +1425,9 @@ def main() -> int:
         "send-eth": cmd_send_eth,
         "send-erc20": cmd_send_erc20,
         "sign-swap-sol": cmd_sign_swap_sol,
+        "nonce-status": cmd_nonce_status,
+        "nonce-init": cmd_nonce_init,
+        "nonce-withdraw": cmd_nonce_withdraw,
         "sign-poa-owns": cmd_sign_poa_owns,
         "contacts-add": cmd_contacts,
         "contacts-list": cmd_contacts,

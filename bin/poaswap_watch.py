@@ -243,6 +243,9 @@ def process_swaps(q: Dict[str, Any]) -> Dict[str, Any]:
         prev_stage = str(sw.get("last_stage") or "")
 
         # 1. Taker receipt_ready check (immediate button alert when seller signs)
+        if role == "sc_taker":
+            # Self-custody takes are tracked & polled directly by process_sc_takes()
+            continue
         receipt_ready = False
         if role == "taker" and ref and sw.get("account_alias"):
             try:
@@ -326,6 +329,61 @@ def process_swaps(q: Dict[str, Any]) -> Dict[str, Any]:
     return {"checked": len(due_keys), "retired": retired, "expired_notified": len(newly_expired), "remaining": len(swaps)}
 
 
+def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Poll awaiting_receipt self-custody POA buys (`POST /api/swap-receipt-read` via signed coord-req),
+    verify maker receipts cryptographically offline, stage 1-tap `pending_sc_complete.json`, and
+    send `receipt-ready` Telegram buttons (or clean 0-SOL-spent voided alerts).
+    """
+    from poaswap_exec import _stage_sc_complete_pointer, list_sc_takes, poll_sc_take_receipt, save_sc_take
+
+    takes = list_sc_takes()
+    if not takes:
+        return {"checked": 0, "receipt_ready": 0, "voided": 0}
+    checked = 0
+    newly_ready: List[Dict[str, Any]] = []
+    voided = 0
+    swaps = q.get("swaps") or {}
+
+    for t in takes:
+        st = str(t.get("stage") or "")
+        oid = str(t.get("offer_id") or "").lower()
+        if st in ("fill_submitted", "voided"):
+            # Retire stale sc_taker watch_queue shadow entry if present
+            for k in list(swaps.keys()):
+                if oid and oid in k.lower() and str((swaps.get(k) or {}).get("role") or "") == "sc_taker":
+                    del swaps[k]
+            continue
+        if st != "awaiting_receipt":
+            continue
+        pr = poll_sc_take_receipt(t, min_interval_s=15)
+        if pr.get("status") == "throttled":
+            continue
+        checked += 1
+        if pr.get("status") == "receipt_ready":
+            newly_ready.append(t)
+        elif pr.get("status") == "voided" and not t.get("voided_notified"):
+            t["voided_notified"] = True
+            save_sc_take(t)
+            voided += 1
+            send_telegram(
+                f"🚫 Buy order {short_id(oid, 6, 4)} expired before seller signed — 0 {t.get('asset', 'SOL')} spent."
+            )
+
+    if newly_ready:
+        _stage_sc_complete_pointer(newly_ready, ttl_s=1800)
+        lines = [f"⚡ Seller Receipt Verified ({len(newly_ready)} POA buy(s) ready!)"]
+        for t in newly_ready[:4]:
+            lines.append(
+                f"• {short_id(t['offer_id'], 6, 4)}: Pay {t['want_amount']} {t['asset']} -> "
+                f"{format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('taker_wallet')})"
+            )
+        lines.append("\nTap ✅ Complete Swap Take to send payment & claim your POA:")
+        send_preset("receipt-ready", text="\n".join(lines))
+
+    return {"checked": checked, "receipt_ready": len(newly_ready), "voided": voided}
+
+
 def main() -> int:
     q = load_watch_queue()
     rep = {
@@ -333,6 +391,7 @@ def main() -> int:
         "txs": process_txs(q),
         "jobs": process_jobs(q),
         "swaps": process_swaps(q),
+        "sc_takes": process_sc_takes(q),
     }
     save_watch_queue(q)
     print(json.dumps(rep, indent=2))

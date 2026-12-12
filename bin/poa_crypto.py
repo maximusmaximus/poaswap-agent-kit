@@ -402,6 +402,209 @@ def sign_swap_cancel_tx(
     return _sign_ledger_tx(privkey_b58, unsigned)
 
 
+def sign_swap_fill_tx(
+    privkey_b58: str,
+    *,
+    offer_id: str,
+    chain: str,
+    ref: str,
+    recv_sig: str,
+    nonce: int,
+    ts: int,
+    parents: List[str],
+    chain_id: str = CHAIN_ID,
+) -> Tuple[Dict[str, Any], str]:
+    """Build and sign a self-custody on-ledger `swap-fill` tx with verified maker receipt `proof.recv_sig`."""
+    wallet = wallet_from_privkey_b58(privkey_b58)
+    oid = str(offer_id or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{64}$", oid):
+        raise CryptoError("BAD_OFFER_ID", "offer_id must be 64 lowercase hex chars")
+    ch = str(chain or "").strip().lower()
+    if ch not in SWAP_CHAINS:
+        raise CryptoError("BAD_CHAIN", f"Swap chain must be one of {sorted(SWAP_CHAINS)}")
+    ref_s = str(ref or "").strip()
+    rsig_s = str(recv_sig or "").strip()
+    if not ref_s or not rsig_s:
+        raise CryptoError("BAD_PROOF", "swap-fill requires non-empty proof.ref and proof.recv_sig")
+    _validate_tx_envelope(nonce, ts, parents)
+    unsigned = {
+        "type": "swap-fill",
+        "cid": chain_id,
+        "from": wallet["address"],
+        "offer": oid,
+        "proof": {"chain": ch, "ref": ref_s, "recv_sig": rsig_s},
+        "nonce": nonce,
+        "parents": parents,
+        "ts": ts,
+    }
+    return _sign_ledger_tx(privkey_b58, unsigned)
+
+
+def sign_coord_req(
+    privkey_b58: str,
+    *,
+    op: str,
+    fields: Dict[str, Any],
+    ts: Optional[int] = None,
+    req_nonce: Optional[str] = None,
+    chain_id: str = CHAIN_ID,
+) -> Dict[str, Any]:
+    """
+    Build and sign a minepoa.com self-custody coordination request (`coord-req`) for
+    `POST /api/swap-intent` (`op='swap-intent'`) or `POST /api/swap-receipt-read` (`op='swap-receipt'`).
+    Signed with Ed25519 over canonical JSON of the unsigned body (matching poa.mjs `signBody`).
+    """
+    wallet = wallet_from_privkey_b58(privkey_b58)
+    op_s = str(op or "").strip()
+    if op_s not in ("swap-intent", "swap-receipt"):
+        raise CryptoError("BAD_COORD_OP", f"Unsupported coord-req op: {op!r}")
+    now_ts = int(ts if ts is not None else datetime.datetime.now(datetime.timezone.utc).timestamp())
+    rn = str(req_nonce or secrets.token_hex(16)).strip().lower()
+    if not re.match(r"^[0-9a-f]{16,64}$", rn):
+        raise CryptoError("BAD_REQ_NONCE", "req_nonce must be 16..64 lowercase hex chars")
+    unsigned: Dict[str, Any] = {
+        "type": "coord-req",
+        "op": op_s,
+        "cid": str(chain_id or CHAIN_ID),
+        "from": wallet["address"],
+        "ts": now_ts,
+        "req_nonce": rn,
+    }
+    for k, v in (fields or {}).items():
+        if k in ("type", "op", "cid", "from", "ts", "req_nonce", "sig"):
+            continue
+        unsigned[str(k)] = v
+    preimage = canonical_json(unsigned).encode("utf-8")
+    sig_b58 = ed25519_sign_b58(privkey_b58, preimage)
+    if not ed25519_verify_b58(wallet["address"], preimage, sig_b58):
+        raise CryptoError("SELF_VERIFY_FAILED", "coord-req signature self-verification failed")
+    signed = dict(unsigned)
+    signed["sig"] = sig_b58
+    return signed
+
+
+def build_swap_receipt_msg(
+    *,
+    offer_id: str,
+    maker: str,
+    taker: str,
+    poa_amount: str,
+    want_chain: str,
+    want_asset: str,
+    want_amount: str,
+    want_to: str,
+    expires_ts: int,
+    ref: str,
+    chain_id: str = CHAIN_ID,
+) -> str:
+    """Exact UTF-8 receipt message matching poa.mjs `externalReceiptMsg` (`poa-swapfill-v1:` + canonical JSON)."""
+    return "poa-swapfill-v1:" + canonical_json(
+        {
+            "chain_id": str(chain_id or CHAIN_ID),
+            "offer": str(offer_id).strip().lower(),
+            "maker": str(maker).strip(),
+            "taker": str(taker).strip(),
+            "poa_amount": format_micros_to_poa(parse_poa_to_micros(str(poa_amount), allow_zero=False)),
+            "want_chain": str(want_chain).strip().lower(),
+            "want_asset": str(want_asset).strip(),
+            "want_amount": str(want_amount).strip(),
+            "want_to": str(want_to).strip(),
+            "expires_ts": int(expires_ts),
+            "ref": str(ref).strip(),
+        }
+    )
+
+
+def verify_swap_receipt_offline(
+    *,
+    receipt_msg: str,
+    recv_sig: str,
+    signer: str,
+    expected_offer: str,
+    expected_taker: str,
+    expected_ref: str,
+    expected_want_to: str,
+    want_chain: str,
+    expected_maker: Optional[str] = None,
+    expected_poa_amount: Optional[str] = None,
+    expected_want_amount: Optional[str] = None,
+    chain_id: str = CHAIN_ID,
+) -> Tuple[bool, str]:
+    """
+    Fail-closed offline cryptographic verification of a maker's release receipt BEFORE broadcasting payment.
+    Verifies signer identity, `poa-swapfill-v1:` canonical payload binding, and Ed25519 / EIP-191 signature.
+    """
+    ch = str(want_chain or "").strip().lower()
+    exp_to = str(expected_want_to or "").strip()
+    sgn = str(signer or "").strip()
+    if ch == "solana":
+        if sgn != exp_to:
+            return False, f"Receipt signer {sgn} != offer want.to {exp_to}"
+    elif ch in ("ethereum", "base"):
+        if sgn.lower() != exp_to.lower():
+            return False, f"Receipt signer {sgn} != offer want.to {exp_to}"
+    else:
+        return False, f"Unsupported receipt verification chain: {ch}"
+
+    prefix = "poa-swapfill-v1:"
+    if not isinstance(receipt_msg, str) or not receipt_msg.startswith(prefix):
+        return False, "Receipt message missing poa-swapfill-v1: prefix"
+    try:
+        payload = json.loads(receipt_msg[len(prefix):])
+    except Exception as exc:
+        return False, f"Receipt message JSON malformed: {exc}"
+    if not isinstance(payload, dict):
+        return False, "Receipt payload must be a JSON object"
+    if str(payload.get("offer") or "").lower() != str(expected_offer).strip().lower():
+        return False, "Receipt offer id mismatch"
+    if str(payload.get("taker") or "") != str(expected_taker).strip():
+        return False, "Receipt taker address mismatch"
+    if str(payload.get("ref") or "") != str(expected_ref).strip():
+        return False, "Receipt payment ref mismatch"
+    if str(payload.get("want_chain") or "").lower() != ch:
+        return False, "Receipt want_chain mismatch"
+    p_to = str(payload.get("want_to") or "").strip()
+    if (p_to != exp_to) if ch == "solana" else (p_to.lower() != exp_to.lower()):
+        return False, "Receipt want_to mismatch"
+    if chain_id and str(payload.get("chain_id") or "") not in (str(chain_id), "poa"):
+        return False, f"Receipt chain_id mismatch: {payload.get('chain_id')}"
+    if expected_maker and str(payload.get("maker") or "") != str(expected_maker).strip():
+        return False, "Receipt maker mismatch"
+    if expected_poa_amount:
+        try:
+            if parse_poa_to_micros(str(payload.get("poa_amount") or "0"), allow_zero=False) != parse_poa_to_micros(str(expected_poa_amount), allow_zero=False):
+                return False, "Receipt poa_amount mismatch"
+        except Exception:
+            return False, "Receipt poa_amount unparseable"
+    if expected_want_amount:
+        try:
+            from decimal import Decimal
+            if Decimal(str(payload.get("want_amount") or "0")) != Decimal(str(expected_want_amount)):
+                return False, "Receipt want_amount mismatch"
+        except Exception:
+            return False, "Receipt want_amount unparseable"
+
+    # Cryptographic signature verification
+    msg_bytes = receipt_msg.encode("utf-8")
+    rsig = str(recv_sig or "").strip()
+    if not rsig:
+        return False, "Missing recv_sig"
+    if ch == "solana":
+        try:
+            pub = Ed25519PublicKey.from_public_bytes(b58decode(exp_to, expected_len=32))
+            pub.verify(b58decode(rsig, expected_len=64), msg_bytes)
+            return True, "OK"
+        except Exception:
+            return False, "Invalid Solana Ed25519 recv_sig over receipt_msg"
+    try:
+        from poa_chain_crypto import evm_verify_personal_sign
+        if evm_verify_personal_sign(exp_to, receipt_msg, rsig):
+            return True, "OK"
+        return False, "Invalid EVM EIP-191 recv_sig over receipt_msg"
+    except Exception as exc:
+        return False, f"EVM receipt verification failed: {exc}"
+
+
 def sign_chains_update_tx(
     privkey_b58: str,
     *,
@@ -520,7 +723,9 @@ def sign_ownership_proof(
         '"type":"swap-offer"',
         '"type":"swap-cancel"',
         '"type":"swap-fill"',
+        '"type":"coord-req"',
         "poaswap-intent",
+        "poa-swapfill-v1:",
         "poa-idlink-v1:",
         "poa-owns:",
     ):

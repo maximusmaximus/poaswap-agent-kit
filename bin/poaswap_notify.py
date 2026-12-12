@@ -183,7 +183,7 @@ PRESETS: Dict[str, Tuple[str, List[List[Dict[str, str]]], bool, bool]] = {
     "receipt-ready": (
         "⚡ Seller signed your release receipt — ready to finish swap broadcast:",
         [
-            [{"text": "✅ Complete Swap Take"}, {"text": "🧾 Check Swap Stage"}],
+            [{"text": "✅ Complete Swap Take"}, {"text": "🛒 Active Buys / Receipts"}],
             [{"text": "📜 My Swaps & Intents"}, {"text": "🏠 Main Menu"}],
         ],
         False,
@@ -203,11 +203,10 @@ PRESETS: Dict[str, Tuple[str, List[List[Dict[str, str]]], bool, bool]] = {
     "swaps": (
         "⚡ POASwap Buy / Sell Kitchen Sink — choose an action:",
         [
-            [{"text": "⚡ Buy POA (Take Offer)"}, {"text": "🏷️ Sell POA (Single Offer)"}],
-            [{"text": "🪜 Build Sell Ladder"}, {"text": "🛒 Swap / Ladder Plan"}],
+            [{"text": "⚡ Buy Cheapest POA"}, {"text": "🛒 Active Buys / Receipts"}],
+            [{"text": "🏷️ Sell POA (Single Offer)"}, {"text": "🪜 Build Sell Ladder"}],
             [{"text": "📣 Post Buy Intent (RFQ)"}, {"text": "🧹 Cancel Expired Offers"}],
-            [{"text": "🧾 Check Swap / Receipt"}, {"text": "💸 Withdraw Emblem SOL"}],
-            [{"text": "🏠 Main Menu"}],
+            [{"text": "📊 Book & Price"}, {"text": "🏠 Main Menu"}],
         ],
         False,
         False,

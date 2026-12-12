@@ -50,10 +50,13 @@ from poa_crypto import (
     parse_poa_to_micros,
     redact_secrets,
     sign_chains_update_tx,
+    sign_coord_req,
     sign_identity_link_tx,
     sign_poaswap_intent,
     sign_swap_cancel_tx,
+    sign_swap_fill_tx,
     sign_swap_offer_tx,
+    verify_swap_receipt_offline,
 )
 from poa_http import format_asset_human, format_poa_human, http_request_json, short_id
 from poa_tx_guard import (
@@ -734,6 +737,24 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
         )
         ok_all = bool(ok_pre and dry_check["ok"])
         tok = mint_token(binding, summary=f"Self-custody sell {format_poa_human(amt_norm)} POA -> {want_amt} {asset}") if ok_all else None
+        if tok:
+            _atomic_write_state(
+                get_state_dir() / "pending_sc_offer.json",
+                {
+                    "op": "sc_swap_offer",
+                    "wallet": alias,
+                    "amount": amt_norm,
+                    "chain": chain,
+                    "asset": asset,
+                    "want_amount": want_amt,
+                    "to": pay_to,
+                    "ttl": ttl,
+                    "memo": memo,
+                    "confirm_token": tok["confirm_token"],
+                    "ready": 1,
+                    "expires_at": int(tok["expires_at"]),
+                },
+            )
         out = {
             "ok": ok_all,
             "dry_run": True,
@@ -755,6 +776,10 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
     if not ok:
         print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
         return 2
+    try:
+        (get_state_dir() / "pending_sc_offer.json").unlink(missing_ok=True)
+    except Exception:
+        pass
     nonce, ts, parents = resolve_tx_params(wallet["address"])
     if nonce_override is not None:
         nonce = max(1, int(nonce_override))
@@ -927,6 +952,20 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
             dry_endpoint=True,
         )
         tok = mint_token(binding, summary=f"Update verified chains map for {alias}") if dry_check["ok"] else None
+        if tok:
+            _atomic_write_state(
+                get_state_dir() / "pending_sc_chains.json",
+                {
+                    "op": "sc_chains_update",
+                    "wallet": alias,
+                    "chains_json": json.dumps(chains),
+                    "proofs_json": json.dumps(proofs_final) if proofs_final else None,
+                    "allow_unverified": allow_unverified,
+                    "confirm_token": tok["confirm_token"],
+                    "ready": 1,
+                    "expires_at": int(tok["expires_at"]),
+                },
+            )
         out: Dict[str, Any] = {
             "ok": dry_check["ok"],
             "dry_run": True,
@@ -950,6 +989,10 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
     if not ok:
         print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
         return 2
+    try:
+        (get_state_dir() / "pending_sc_chains.json").unlink(missing_ok=True)
+    except Exception:
+        pass
     nonce, ts, parents = resolve_tx_params(wallet["address"])
     if nonce_override is not None:
         nonce = max(1, int(nonce_override))
@@ -988,11 +1031,11 @@ def _retire_watched_swap(offer_id: str) -> None:
 
 
 def _load_active_pending_batches(op: Optional[str] = None) -> List[Tuple[Path, Dict[str, Any]]]:
-    """Return all unexpired pending_*batch*.json pointers (pruning stale expired pointers)."""
+    """Return all unexpired pending_*.json pointers (pruning stale expired pointers)."""
     sd = get_state_dir()
     now_s = int(time.time())
     active: List[Tuple[Path, Dict[str, Any]]] = []
-    for p in sorted(sd.glob("pending_*batch*.json")):
+    for p in sorted(sd.glob("pending_*.json")):
         try:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
@@ -1687,16 +1730,833 @@ def cmd_sc_cancels_batch(args: argparse.Namespace) -> int:
     return 0 if len(failed) == 0 else 2
 
 
+# ── Self-Custody Buy POA (Receipt-Before-Broadcast via coord-req + Durable Nonce) ──
+
+
+def sc_takes_dir(state_dir: Optional[Path] = None) -> Path:
+    d = (state_dir or get_state_dir()) / "sc_takes"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except Exception:
+        pass
+    return d
+
+
+def _sc_take_path(offer_id: str, ref: str, state_dir: Optional[Path] = None) -> Path:
+    oid = re.sub(r"[^0-9a-f]", "", str(offer_id or "").lower())[:12] or "offer"
+    rf = re.sub(r"[^A-Za-z0-9]", "", str(ref or ""))[:12] or "ref"
+    return sc_takes_dir(state_dir) / f"{oid}_{rf}.json"
+
+
+def save_sc_take(rec: Dict[str, Any], state_dir: Optional[Path] = None) -> Path:
+    rec["updated_at"] = int(time.time())
+    p = _sc_take_path(str(rec.get("offer_id") or ""), str(rec.get("ref") or ""), state_dir=state_dir)
+    _atomic_write_state(p, rec)
+    return p
+
+
+def list_sc_takes(state_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    d = sc_takes_dir(state_dir)
+    for p in sorted(d.glob("*.json")):
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("offer_id"):
+                doc["_path"] = str(p)
+                out.append(doc)
+        except Exception:
+            continue
+    out.sort(key=lambda r: int(r.get("created_at") or 0), reverse=True)
+    return out
+
+
+def _fetch_minepoa_chain_id() -> str:
+    try:
+        c, p, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/params", timeout=10.0)
+        if c == 200 and isinstance(p, dict) and p.get("chain_id"):
+            return str(p["chain_id"])
+    except Exception:
+        pass
+    return CHAIN_ID
+
+
+def _pick_uncontested_book_offers(
+    pair: str = "SOL-solana",
+    count: int = 1,
+    *,
+    max_price: Optional[float] = None,
+    exclude_ids: Optional[set] = None,
+) -> List[str]:
+    excl = {str(x).lower() for x in (exclude_ids or set())}
+    code, book = rest_get("/book", {"pair": pair})
+    if code != 200 or not isinstance(book, dict):
+        return []
+    want_asset = pair.split("-", 1)[0].upper() if "-" in pair else pair.upper()
+    want_chain = pair.split("-", 1)[1].lower() if "-" in pair else "solana"
+    asks: List[Dict[str, Any]] = []
+    for p in (book.get("pairs") or []):
+        if not isinstance(p, dict):
+            continue
+        if str(p.get("asset") or "").upper() == want_asset and str(p.get("chain") or "").lower() == want_chain:
+            asks.extend([a for a in (p.get("asks") or []) if isinstance(a, dict)])
+    cands: List[Tuple[float, str]] = []
+    for a in asks:
+        oid = str(a.get("id") or a.get("offer_id") or "").strip().lower()
+        if not oid or oid in excl:
+            continue
+        if a.get("takeable") is False or a.get("spoken_for") is True or a.get("held") is True:
+            continue
+        payout = a.get("payout") if isinstance(a.get("payout"), dict) else {}
+        if payout and str(payout.get("state") or "").lower() != "verified":
+            continue
+        try:
+            px = float(a.get("px") or 0)
+        except Exception:
+            px = 0.0
+        if max_price is not None and px > float(max_price):
+            continue
+        cands.append((px, oid))
+    cands.sort(key=lambda x: x[0])
+    return [oid for _, oid in cands[: max(1, int(count))]]
+
+
+def _inspect_live_offer_for_take(offer_id: str) -> Dict[str, Any]:
+    oid = str(offer_id or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{64}$", oid):
+        raise ValueError(f"Invalid 64-hex offer id: {offer_id!r}")
+    c_sw, sw, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swaps/{oid}", timeout=15.0)
+    if c_sw != 200 or not isinstance(sw, dict):
+        raise RuntimeError(f"OFFER_NOT_FOUND: GET /api/swaps/{short_id(oid)} returned HTTP {c_sw}")
+    state = str(sw.get("state") or "").lower()
+    if state != "open":
+        raise RuntimeError(f"OFFER_NOT_OPEN: Offer {short_id(oid)} state is '{state}', not 'open'.")
+    now_s = int(time.time())
+    exp_ts = int(sw.get("expires_ts") or 0)
+    if exp_ts and exp_ts <= now_s + 300:
+        raise RuntimeError(f"OFFER_EXPIRING: Offer {short_id(oid)} expires too soon (< 5 min).")
+    want = sw.get("want") if isinstance(sw.get("want"), dict) else {}
+    w_chain = str(want.get("chain") or "").strip().lower()
+    w_asset = str(want.get("asset") or "").strip()
+    w_amt = str(want.get("amount") or "").strip()
+    w_to = str(want.get("to") or "").strip()
+    if w_chain not in ("solana", "ethereum", "base") or not w_amt or not w_to:
+        raise RuntimeError(f"OFFER_UNSUPPORTED_WANT: Unsupported want leg {w_asset} on {w_chain}.")
+
+    # Check live swap-intents to ensure nobody else holds a receipt or already broadcast!
+    c_in, intents, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swap-intents/{oid}", timeout=15.0)
+    if c_in == 200 and isinstance(intents, list):
+        for row in intents:
+            if not isinstance(row, dict) or row.get("voided") or row.get("voided_at"):
+                continue
+            if row.get("broadcast") is True or row.get("receipt_ready") is True:
+                raise RuntimeError(f"OFFER_SPOKEN_FOR: Offer {short_id(oid)} is already held by another taker.")
+
+    fee = sw.get("fee") if isinstance(sw.get("fee"), dict) else {}
+    poa_locked = str(sw.get("poa_locked") or sw.get("amount") or "0")
+    taker_recv = str(fee.get("taker_receives_poa") or poa_locked)
+    return {
+        "offer_id": oid,
+        "maker": str(sw.get("maker") or ""),
+        "poa_locked": poa_locked,
+        "taker_receives_poa": taker_recv,
+        "want_chain": w_chain,
+        "want_asset": w_asset,
+        "want_amount": w_amt,
+        "want_to": w_to,
+        "expires_ts": exp_ts,
+    }
+
+
+def _stage_sc_complete_pointer(ready_takes: List[Dict[str, Any]], *, ttl_s: int = 1800) -> Dict[str, Any]:
+    items = [
+        {
+            "offer_id": t["offer_id"],
+            "ref": t["ref"],
+            "recv_sig": t["recv_sig"],
+            "want_to": t["want_to"],
+            "want_amount": t["want_amount"],
+            "signed_tx_sha256": hashlib.sha256(str(t.get("signed_tx") or "").encode("utf-8")).hexdigest(),
+        }
+        for t in ready_takes
+    ]
+    binding = canonical_binding(
+        op="sc_take_complete",
+        wallet_alias=str(ready_takes[0].get("taker_wallet") or "default"),
+        actor=str(ready_takes[0].get("taker_address") or ""),
+        target=f"{len(ready_takes)}take(s)",
+        amount_micros=sum(parse_poa_to_micros(str(t.get("poa_amount") or "0"), allow_zero=True) for t in ready_takes),
+        params={"items": items},
+    )
+    tok = mint_token(
+        binding,
+        ttl_s=ttl_s,
+        allow_long_ttl=True,
+        summary=f"Complete {len(ready_takes)} verified self-custody POA buy(s)",
+    )
+    _atomic_write_state(
+        get_state_dir() / "pending_sc_complete.json",
+        {
+            "op": "sc_take_complete",
+            "offers": [t["offer_id"] for t in ready_takes],
+            "confirm_token": tok["confirm_token"],
+            "ready": len(ready_takes),
+            "expires_at": int(tok["expires_at"]),
+        },
+    )
+    return tok
+
+
+def poll_sc_take_receipt(rec: Dict[str, Any], *, min_interval_s: int = 10) -> Dict[str, Any]:
+    """
+    Poll `POST https://minepoa.com/api/swap-receipt-read` with a fresh signed `coord-req`
+    for a single self-custody take, enforcing >= 10s rate limit and full offline verification.
+    """
+    now_s = int(time.time())
+    last_ts = int(rec.get("last_receipt_poll_ts") or 0)
+    if min_interval_s > 0 and now_s - last_ts < min_interval_s:
+        return {"status": "throttled", "wait_s": min_interval_s - (now_s - last_ts), "take": rec}
+    if rec.get("stage") not in ("awaiting_receipt",):
+        return {"status": str(rec.get("stage") or "unknown"), "take": rec}
+
+    _, wallet = load_wallet(rec.get("taker_wallet"))
+    cid = str(rec.get("chain_id") or _fetch_minepoa_chain_id())
+    req_body = sign_coord_req(
+        wallet["privkey"],
+        op="swap-receipt",
+        fields={"offer": rec["offer_id"], "ref": rec["ref"]},
+        chain_id=cid,
+    )
+    rec["last_receipt_poll_ts"] = now_s
+    code, resp, _ = http_request_json("POST", f"{MINEPOA_BASE}/api/swap-receipt-read", body=req_body, timeout=15.0)
+    if code == 410 and isinstance(resp, dict) and str(resp.get("reason") or "") == "voided":
+        rec["stage"] = "voided"
+        rec["voided_at"] = resp.get("voided_at") or now_s
+        save_sc_take(rec)
+        return {"status": "voided", "take": rec}
+    if code == 429:
+        save_sc_take(rec)
+        return {"status": "rate_limited", "retry_after_s": (resp.get("retry_after_seconds") if isinstance(resp, dict) else 15), "take": rec}
+    if code == 200 and isinstance(resp, dict) and resp.get("receipt_ready") is True:
+        recv_sig = str(resp.get("recv_sig") or "").strip()
+        receipt_msg = str(resp.get("receipt_msg") or "")
+        signer = str(resp.get("signer") or "").strip()
+        ok_v, v_msg = verify_swap_receipt_offline(
+            receipt_msg=receipt_msg,
+            recv_sig=recv_sig,
+            signer=signer,
+            expected_offer=rec["offer_id"],
+            expected_taker=rec["taker_address"],
+            expected_ref=rec["ref"],
+            expected_want_to=rec["want_to"],
+            want_chain=rec["chain"],
+            expected_maker=rec.get("maker"),
+            expected_poa_amount=rec.get("poa_amount"),
+            expected_want_amount=rec.get("want_amount"),
+            chain_id=cid,
+        )
+        if not ok_v:
+            rec["receipt_verify_error"] = v_msg
+            save_sc_take(rec)
+            return {"status": "verify_failed", "error": v_msg, "take": rec}
+        rec["recv_sig"] = recv_sig
+        rec["receipt_msg"] = receipt_msg
+        rec["signer"] = signer
+        rec["hold_until"] = int(resp.get("hold_until") or (now_s + int(rec.get("hold_s") or 1800)))
+        rec["receipt_verified"] = True
+        rec["stage"] = "receipt_ready"
+        save_sc_take(rec)
+        return {"status": "receipt_ready", "verified": True, "take": rec}
+
+    save_sc_take(rec)
+    return {"status": "awaiting_receipt", "http_status": code, "take": rec}
+
+
+def cmd_sc_swap_take(args: argparse.Namespace) -> int:
+    """
+    Self-custody receipt-before-broadcast POA buy (`POST /api/swap-intent` via signed `coord-req`).
+    Stage 1 (--dry-run --notify -> Approve Swap -> confirm-pending): signs exact SOL/EVM payment
+    offline WITHOUT broadcasting and registers the take so the maker signs a release receipt.
+    """
+    from decimal import Decimal
+    from poa_chain_crypto import EVM_CHAINS, evm_sign_eip1559_tx
+    from poaswap_wallet import (
+        cmd_nonce_init,
+        decimal_to_atomic,
+        evm_rpc,
+        fetch_evm_balances,
+        fetch_sol_balances,
+        load_crypto_wallet,
+        sol_fetch_durable_nonce,
+        sol_sign_durable_transfer,
+    )
+
+    alias, wallet = load_wallet(getattr(args, "wallet", None))
+    existing_takes = list_sc_takes()
+    active_for_wallet = [
+        t for t in existing_takes
+        if t.get("taker_address") == wallet["address"] and t.get("stage") in ("awaiting_receipt", "receipt_ready")
+    ]
+    used_offer_ids = {str(t.get("offer_id") or "").lower() for t in active_for_wallet}
+    remaining_cap = max(0, 2 - len(active_for_wallet))
+
+    req_offers: List[str] = []
+    if getattr(args, "offer", None):
+        req_offers = [x.strip().lower() for x in str(args.offer).split(",") if x.strip()]
+    elif getattr(args, "auto", False):
+        cnt = max(1, min(2, int(getattr(args, "count", 1) or 1)))
+        if remaining_cap == 0:
+            print(json.dumps({"ok": False, "code": "OPEN_TAKE_LIMIT", "active_takes": len(active_for_wallet), "error": f"Wallet '{alias}' already has 2 open takes (network max per address). Wait for receipts or complete them first."}, indent=2))
+            return 2
+        cnt = min(cnt, remaining_cap)
+        pair = str(getattr(args, "pair", "SOL-solana") or "SOL-solana")
+        max_px = float(args.max_price) if getattr(args, "max_price", None) is not None else None
+        req_offers = _pick_uncontested_book_offers(pair, cnt, max_price=max_px, exclude_ids=used_offer_ids)
+        if not req_offers:
+            print(json.dumps({"ok": False, "code": "NO_OPEN_OFFERS", "error": f"No uncontested verified asks found on {pair}."}, indent=2))
+            return 2
+    else:
+        raise ValueError("Provide --offer <64hex> or --auto [--count 1..2].")
+
+    if len(req_offers) > 2:
+        raise ValueError("minepoa allows at most 2 open self-custody takes per PoA address at once.")
+    if len(req_offers) > remaining_cap:
+        print(json.dumps({"ok": False, "code": "OPEN_TAKE_LIMIT", "active_takes": len(active_for_wallet), "requested": len(req_offers), "error": f"Wallet '{alias}' already has {len(active_for_wallet)}/2 open takes active. Complete or wait for them before opening more."}, indent=2))
+        return 2
+
+    ok_pre, pre_msg, _ = preflight_write_safety(require_swaps_live=True)
+    if not ok_pre:
+        print(json.dumps({"ok": False, "code": "PREFLIGHT_BLOCKED", "error": pre_msg}, indent=2))
+        return 2
+
+    offers_info = [_inspect_live_offer_for_take(oid) for oid in req_offers]
+    chains_seen = {o["want_chain"] for o in offers_info}
+    if len(chains_seen) != 1:
+        raise ValueError("All offers in a single sc-swap-take must use the same payment chain.")
+    pay_chain = next(iter(chains_seen))
+    crypto_kind = "solana" if pay_chain == "solana" else "evm"
+    c_alias, c_doc = load_crypto_wallet(getattr(args, "from_crypto", None), chain=crypto_kind)
+    allow_recent_bh = bool(getattr(args, "allow_recent_blockhash", False))
+
+    # Balance & durable nonce preflight
+    total_want_dec = sum(Decimal(o["want_amount"]) for o in offers_info)
+    total_poa_m = sum(parse_poa_to_micros(o["poa_locked"], allow_zero=False) for o in offers_info)
+    total_recv_m = sum(parse_poa_to_micros(o["taker_receives_poa"], allow_zero=False) for o in offers_info)
+    slot_assignments: List[Optional[int]] = [None] * len(offers_info)
+    bal_human = "?"
+
+    if pay_chain == "solana":
+        bal = fetch_sol_balances(c_doc["address"])
+        have_lamports = int(bal.get("lamports") or 0)
+        bal_human = f"{format_asset_human(bal.get('sol'))} SOL"
+        need_lamports = sum(decimal_to_atomic(o["want_amount"], 9) for o in offers_info) + (5000 * len(offers_info))
+        if have_lamports < need_lamports:
+            print(json.dumps({"ok": False, "code": "INSUFFICIENT_SOL", "have_lamports": have_lamports, "need_lamports": need_lamports, "error": f"Need {format_asset_human(Decimal(need_lamports)/Decimal(10**9))} SOL, vault '{c_alias}' has {bal_human}."}, indent=2))
+            return 2
+        if not allow_recent_bh:
+            busy_slots = {
+                int(t["nonce_slot"])
+                for t in existing_takes
+                if t.get("crypto_address") == c_doc["address"]
+                and t.get("nonce_slot") is not None
+                and t.get("stage") in ("awaiting_receipt", "receipt_ready")
+            }
+            forced_slot = getattr(args, "nonce_slot", None)
+            cand_slots = [int(forced_slot)] if forced_slot is not None else [0, 1]
+            ready_slots: List[int] = []
+            for s in cand_slots:
+                if s in busy_slots:
+                    continue
+                ni = sol_fetch_durable_nonce(c_doc["address"], slot=s)
+                if ni.get("initialized"):
+                    ready_slots.append(s)
+            if len(ready_slots) < len(offers_info):
+                # Seamlessly stage the one-time refundable Solana durable-nonce setup!
+                if args.dry_run or not args.confirm:
+                    import contextlib, io as _io
+                    nbuf = _io.StringIO()
+                    with contextlib.redirect_stdout(nbuf):
+                        cmd_nonce_init(
+                            argparse.Namespace(
+                                alias=c_alias,
+                                slot=0,
+                                slots=2,
+                                dry_run=True,
+                                confirm=None,
+                                notify=bool(getattr(args, "notify", False)),
+                            )
+                        )
+                    try:
+                        n_setup = json.loads(nbuf.getvalue())
+                    except Exception:
+                        n_setup = {}
+                    print(
+                        json.dumps(
+                            {
+                                "ok": False,
+                                "code": "NONCE_SETUP_STAGED",
+                                "crypto_wallet": c_alias,
+                                "ready_slots": ready_slots,
+                                "needed_slots": len(offers_info),
+                                "nonce_setup": n_setup,
+                                "error": "One-time Solana durable nonce setup staged (~0.00108 SOL refundable rent for 2 slots). Approve the button above, then re-run your POA buy.",
+                            },
+                            indent=2,
+                        )
+                    )
+                    return 2
+                raise RuntimeError("NONCE_ACCOUNT_REQUIRED: Initialize Solana durable nonce slots first (`poaswap_wallet.py nonce-init`).")
+            slot_assignments = ready_slots[: len(offers_info)]
+    else:
+        ebal = fetch_evm_balances(c_doc["address"])
+        net_b = (ebal.get("networks") or {}).get(pay_chain) or {}
+        have_wei = int(net_b.get("wei") or 0)
+        bal_human = f"{format_asset_human(net_b.get('eth', '0'))} ETH"
+        need_wei = sum(decimal_to_atomic(o["want_amount"], 18) for o in offers_info) + (500_000_000_000_000 * len(offers_info))
+        if have_wei < need_wei:
+            print(json.dumps({"ok": False, "code": "INSUFFICIENT_ETH", "have_wei": have_wei, "need_wei": need_wei, "error": f"Insufficient {pay_chain} ETH in vault '{c_alias}' ({bal_human})."}, indent=2))
+            return 2
+
+    plan_items = [
+        {
+            "offer_id": o["offer_id"],
+            "want_to": o["want_to"],
+            "want_amount": o["want_amount"],
+            "want_asset": o["want_asset"],
+            "want_chain": o["want_chain"],
+            "poa_locked": o["poa_locked"],
+            "taker_receives_poa": o["taker_receives_poa"],
+            "nonce_slot": slot_assignments[i],
+        }
+        for i, o in enumerate(offers_info)
+    ]
+    binding = canonical_binding(
+        op="sc_swap_take",
+        wallet_alias=alias,
+        actor=wallet["address"],
+        target=f"{len(plan_items)}offer(s):{format_asset_human(total_want_dec)}{offers_info[0]['want_asset']}",
+        amount_micros=total_poa_m,
+        params={"crypto_wallet": c_alias, "crypto_address": c_doc["address"], "items": plan_items, "allow_recent_bh": allow_recent_bh},
+    )
+
+    if args.dry_run or not args.confirm:
+        tok = mint_token(
+            binding,
+            summary=f"Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA for {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} (receipt-first)",
+        )
+        _atomic_write_state(
+            get_state_dir() / "pending_sc_take.json",
+            {
+                "op": "sc_swap_take",
+                "wallet": alias,
+                "from_crypto": c_alias,
+                "offers": [o["offer_id"] for o in offers_info],
+                "allow_recent_blockhash": allow_recent_bh,
+                "confirm_token": tok["confirm_token"],
+                "ready": len(offers_info),
+                "expires_at": int(tok["expires_at"]),
+            },
+        )
+        out = {
+            "ok": True,
+            "dry_run": True,
+            "broadcast": False,
+            "wallet": alias,
+            "address": wallet["address"],
+            "crypto_wallet": c_alias,
+            "crypto_label": c_doc.get("label") or c_alias,
+            "crypto_balance": bal_human,
+            "offers": plan_items,
+            "total_poa_gross": format_micros_to_poa(total_poa_m),
+            "total_poa_net": format_micros_to_poa(total_recv_m),
+            "total_pay": f"{format_asset_human(total_want_dec)} {offers_info[0]['want_asset']}",
+            "confirm_token": tok["confirm_token"],
+        }
+        print(json.dumps(out, indent=2))
+        if getattr(args, "notify", False):
+            o_lines = "\n".join(
+                f"  · {short_id(it['offer_id'], 6, 4)}: {format_poa_human(it['taker_receives_poa'])} POA for {it['want_amount']} {it['want_asset']}"
+                for it in plan_items
+            )
+            send_preset(
+                "confirm-swap",
+                text=(
+                    f"⚡ Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA (Safe Receipt-First)\n"
+                    f"• Receive into: {alias}\n"
+                    f"• Pay: {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} from {c_doc.get('label') or c_alias} ({bal_human})\n"
+                    f"• Offers ({len(plan_items)}):\n{o_lines}\n"
+                    f"• Safety: Signs offline & holds payment — 0 {offers_info[0]['want_asset']} sent until seller signs release receipt.\n\n"
+                    f"Tap ✅ Approve Swap:"
+                ),
+            )
+        return 0
+
+    ok, code, msg = verify_and_consume(args.confirm, binding)
+    if not ok:
+        print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
+        return 2
+    try:
+        (get_state_dir() / "pending_sc_take.json").unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    cid = _fetch_minepoa_chain_id()
+    results: List[Dict[str, Any]] = []
+    ready_now: List[Dict[str, Any]] = []
+
+    for i, o in enumerate(offers_info):
+        oid = o["offer_id"]
+        # Best-effort first-taker reserve on poaswap.io
+        try:
+            rest_post("/reserve", {"offer": oid, "agent": wallet["address"]})
+        except Exception:
+            pass
+
+        if pay_chain == "solana":
+            lamports = decimal_to_atomic(o["want_amount"], 9)
+            raw_tx, ref_sig, nmeta = sol_sign_durable_transfer(
+                c_doc,
+                o["want_to"],
+                lamports,
+                slot=int(slot_assignments[i] or 0),
+                allow_recent_blockhash=allow_recent_bh,
+            )
+            signed_tx_str = base64.b64encode(raw_tx).decode("ascii")
+        else:
+            wei = decimal_to_atomic(o["want_amount"], 18)
+            nonce_hex = evm_rpc(pay_chain, "eth_getTransactionCount", [c_doc["address"], "pending"])
+            nonce_i = int(nonce_hex, 16) + i
+            gp_hex = evm_rpc(pay_chain, "eth_gasPrice", [])
+            gp = int(gp_hex, 16)
+            raw_hex, tx_hash = evm_sign_eip1559_tx(
+                c_doc["privkey_hex"],
+                chain_id=int(EVM_CHAINS[pay_chain]["chain_id"]),
+                nonce=nonce_i,
+                max_priority_fee_wei=min(gp, 1_000_000_000),
+                max_fee_wei=max(gp * 2, 2_000_000_000),
+                gas_limit=21000,
+                to_address=o["want_to"],
+                value_wei=wei,
+            )
+            signed_tx_str = raw_hex
+            ref_sig = tx_hash
+            nmeta = {"durable_nonce": False, "slot": None, "nonce_account": None}
+
+        coord_body = sign_coord_req(
+            wallet["privkey"],
+            op="swap-intent",
+            fields={"offer": oid, "signed_tx": signed_tx_str},
+            chain_id=cid,
+        )
+        c_reg, reg_resp, _ = http_request_json("POST", f"{MINEPOA_BASE}/api/swap-intent", body=coord_body, timeout=20.0)
+        if c_reg not in (200, 201) or not isinstance(reg_resp, dict) or not reg_resp.get("ok"):
+            results.append({"offer_id": oid, "ok": False, "http_status": c_reg, "error": redact_secrets(str(reg_resp)[:220])})
+            continue
+
+        ref_final = str(reg_resp.get("ref") or ref_sig)
+        now_s = int(time.time())
+        rec: Dict[str, Any] = {
+            "offer_id": oid,
+            "maker": o["maker"],
+            "taker_wallet": alias,
+            "taker_address": wallet["address"],
+            "crypto_wallet": c_alias,
+            "crypto_address": c_doc["address"],
+            "chain": pay_chain,
+            "asset": o["want_asset"],
+            "poa_amount": o["poa_locked"],
+            "taker_receives_poa": o["taker_receives_poa"],
+            "want_amount": o["want_amount"],
+            "want_to": o["want_to"],
+            "expires_ts": o["expires_ts"],
+            "chain_id": cid,
+            "ref": ref_final,
+            "signed_tx": signed_tx_str,
+            "nonce_slot": nmeta.get("slot"),
+            "nonce_account": nmeta.get("nonce_account"),
+            "durable_nonce": bool(nmeta.get("durable_nonce")),
+            "hold_s": int(reg_resp.get("hold_s") or 1800),
+            "grace_s": int(reg_resp.get("grace_s") or 1800),
+            "stage": "awaiting_receipt",
+            "broadcast": False,
+            "created_at": now_s,
+            "updated_at": now_s,
+            "last_receipt_poll_ts": 0,
+        }
+        save_sc_take(rec)
+        enqueue_swap_watch(
+            offer_id=oid,
+            role="sc_taker",
+            account_alias=alias,
+            pair=f"{o['want_asset']}-{pay_chain}",
+            poa_amount=o["taker_receives_poa"],
+            want_summary=f"{o['want_amount']} {o['want_asset']}",
+            ref=ref_final,
+            last_stage="AwaitingReceipt",
+        )
+        if reg_resp.get("receipt_ready") is True:
+            pr = poll_sc_take_receipt(rec, min_interval_s=0)
+            if pr.get("status") == "receipt_ready":
+                ready_now.append(rec)
+        results.append(
+            {
+                "offer_id": oid,
+                "ok": True,
+                "ref": ref_final,
+                "stage": rec["stage"],
+                "hold_s": rec["hold_s"],
+                "broadcast": False,
+            }
+        )
+
+    ok_cnt = sum(1 for r in results if r.get("ok"))
+    print(json.dumps({"ok": ok_cnt == len(offers_info), "registered": ok_cnt, "total": len(offers_info), "receipt_ready_now": len(ready_now), "results": results}, indent=2))
+    if getattr(args, "notify", False) and ok_cnt > 0:
+        if ready_now:
+            _stage_sc_complete_pointer(ready_now)
+            send_preset(
+                "receipt-ready",
+                text=(
+                    f"⚡ Seller Receipt Ready ({len(ready_now)} buy order(s))\n"
+                    f"• Verified offline! Tap ✅ Complete Swap Take to send payment & claim your POA:"
+                ),
+            )
+        else:
+            send_preset(
+                "swaps",
+                text=(
+                    f"⏳ {ok_cnt} POA Buy Order(s) Registered (0 {offers_info[0]['want_asset']} Sent Yet)\n"
+                    f"• Waiting for seller's signed release receipt (background watcher checks every ~1m).\n"
+                    f"• You'll get a ✅ Complete Swap Take button the moment it arrives."
+                ),
+            )
+    return 0 if ok_cnt == len(offers_info) else 2
+
+
+def cmd_sc_take_complete(args: argparse.Namespace) -> int:
+    """
+    Stage 2 of self-custody POA buy: re-verifies maker's release receipt offline, broadcasts
+    the pre-signed payment ONCE, and submits on-ledger `swap-fill` with `proof.recv_sig`.
+    """
+    from poa_chain_crypto import EVM_CHAINS
+    from poaswap_wallet import evm_rpc, sol_rpc
+
+    offer_filter = (getattr(args, "offer", None) or "").strip().lower() or None
+    all_takes = list_sc_takes()
+    ready = [
+        t for t in all_takes
+        if t.get("stage") in ("receipt_ready", "broadcast_sent")
+        and (not offer_filter or str(t.get("offer_id") or "").lower() == offer_filter)
+    ]
+    if not ready:
+        print(json.dumps({"ok": False, "code": "NO_READY_TAKES", "error": "No self-custody buys have a verified seller receipt ready yet. Wait for the watcher notification or run sc-takes-status --poll."}, indent=2))
+        return 2
+
+    now_s = int(time.time())
+    for t in ready:
+        ok_v, v_msg = verify_swap_receipt_offline(
+            receipt_msg=str(t.get("receipt_msg") or ""),
+            recv_sig=str(t.get("recv_sig") or ""),
+            signer=str(t.get("signer") or ""),
+            expected_offer=str(t["offer_id"]),
+            expected_taker=str(t["taker_address"]),
+            expected_ref=str(t["ref"]),
+            expected_want_to=str(t["want_to"]),
+            want_chain=str(t["chain"]),
+            expected_maker=t.get("maker"),
+            expected_poa_amount=t.get("poa_amount"),
+            expected_want_amount=t.get("want_amount"),
+            chain_id=str(t.get("chain_id") or CHAIN_ID),
+        )
+        if not ok_v:
+            print(json.dumps({"ok": False, "code": "RECEIPT_VERIFY_FAILED", "offer_id": t["offer_id"], "error": v_msg}, indent=2))
+            return 2
+        hold_until = int(t.get("hold_until") or 0)
+        if not t.get("broadcast") and hold_until and now_s >= hold_until - 30:
+            print(json.dumps({"ok": False, "code": "HOLD_EXPIRED", "offer_id": t["offer_id"], "error": "Seller receipt hold window expired — refusing to broadcast payment (0 funds spent)."}, indent=2))
+            return 2
+
+    items = [
+        {
+            "offer_id": t["offer_id"],
+            "ref": t["ref"],
+            "recv_sig": t["recv_sig"],
+            "want_to": t["want_to"],
+            "want_amount": t["want_amount"],
+            "signed_tx_sha256": hashlib.sha256(str(t.get("signed_tx") or "").encode("utf-8")).hexdigest(),
+        }
+        for t in ready
+    ]
+    binding = canonical_binding(
+        op="sc_take_complete",
+        wallet_alias=str(ready[0].get("taker_wallet") or "default"),
+        actor=str(ready[0].get("taker_address") or ""),
+        target=f"{len(ready)}take(s)",
+        amount_micros=sum(parse_poa_to_micros(str(t.get("poa_amount") or "0"), allow_zero=True) for t in ready),
+        params={"items": items},
+    )
+
+    if args.dry_run or not args.confirm:
+        tok = _stage_sc_complete_pointer(ready, ttl_s=1800)
+        print(json.dumps({"ok": True, "dry_run": True, "ready": len(ready), "offers": [t["offer_id"] for t in ready], "confirm_token": tok["confirm_token"]}, indent=2))
+        if getattr(args, "notify", False):
+            lines = [f"⚡ Ready to Complete {len(ready)} POA Buy(s) (Receipt Verified ✓)"]
+            for t in ready:
+                lines.append(f"• {short_id(t['offer_id'], 6, 4)}: Pay {t['want_amount']} {t['asset']} -> Receive {format_poa_human(t['taker_receives_poa'])} POA ({t['taker_wallet']})")
+            lines.append("\nTap ✅ Complete Swap Take to broadcast payment & claim POA:")
+            send_preset("receipt-ready", text="\n".join(lines))
+        return 0
+
+    ok, code, msg = verify_and_consume(args.confirm, binding)
+    if not ok:
+        print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
+        return 2
+    try:
+        (get_state_dir() / "pending_sc_complete.json").unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    results: List[Dict[str, Any]] = []
+    ok_cnt = 0
+    for t in ready:
+        oid = str(t["offer_id"])
+        ch = str(t["chain"])
+        ext_sig = str(t.get("ext_tx_sig") or t.get("ref") or "")
+        ext_url = ""
+        # 1. Broadcast pre-signed payment ONCE (skip if already broadcast on an earlier fill retry)
+        if not t.get("broadcast"):
+            if ch == "solana":
+                sent = sol_rpc("sendTransaction", [str(t["signed_tx"]), {"encoding": "base64", "skipPreflight": False, "preflightCommitment": "confirmed"}])
+                ext_sig = str(sent)
+                ext_url = f"https://solscan.io/tx/{ext_sig}"
+            else:
+                sent = evm_rpc(ch, "eth_sendRawTransaction", [str(t["signed_tx"])])
+                ext_sig = str(sent)
+                ext_url = EVM_CHAINS[ch]["explorer"] + ext_sig
+            t["broadcast"] = True
+            t["ext_tx_sig"] = ext_sig
+            t["ext_explorer_url"] = ext_url
+            t["stage"] = "broadcast_sent"
+            save_sc_take(t)
+            if ch == "solana":
+                for _ in range(10):
+                    time.sleep(2.0)
+                    try:
+                        st = (sol_rpc("getSignatureStatuses", [[ext_sig], {"searchTransactionHistory": True}]) or {}).get("value") or []
+                        if st and isinstance(st[0], dict) and st[0].get("confirmationStatus") in ("confirmed", "finalized"):
+                            break
+                    except Exception:
+                        break
+        else:
+            ext_url = str(t.get("ext_explorer_url") or (f"https://solscan.io/tx/{ext_sig}" if ch == "solana" else ""))
+
+        # 2. Submit on-ledger swap-fill with verified proof.recv_sig
+        w_alias, wallet = load_wallet(t.get("taker_wallet"))
+        nonce, ts, parents = resolve_tx_params(wallet["address"])
+        res_f, _, fill_txid, used_n = sign_and_submit_with_nonce_heal(
+            lambda n, tm, ps, _t=t: sign_swap_fill_tx(
+                wallet["privkey"],
+                offer_id=_t["offer_id"],
+                chain=_t["chain"],
+                ref=_t["ref"],
+                recv_sig=_t["recv_sig"],
+                nonce=n,
+                ts=tm,
+                parents=ps,
+                chain_id=str(_t.get("chain_id") or CHAIN_ID),
+            ),
+            from_address=wallet["address"],
+            wallet_alias=w_alias,
+            initial_nonce=nonce,
+            initial_ts=ts,
+            parents=parents,
+        )
+        fill_ok = res_f.get("state") in (STATE_INCLUDED_OPEN_WINDOW, STATE_BROADCAST_UNKNOWN)
+        if fill_ok:
+            t["fill_txid"] = fill_txid
+            t["stage"] = "fill_submitted"
+            save_sc_take(t)
+            enqueue_tx_watch(
+                txid=fill_txid,
+                from_addr=wallet["address"],
+                to_addr=oid,
+                amount_poa=str(t.get("taker_receives_poa") or "0.000000"),
+                memo="swap-fill",
+                wallet_alias=w_alias,
+                nonce=used_n,
+                initial_state=res_f["state"],
+                tx_type="swap-fill",
+            )
+            ok_cnt += 1
+        results.append(
+            {
+                "offer_id": oid,
+                "ok": fill_ok,
+                "ext_tx_sig": ext_sig,
+                "ext_explorer_url": ext_url,
+                "fill_txid": fill_txid if fill_ok else None,
+                "fill_state": res_f.get("state"),
+            }
+        )
+
+    print(json.dumps({"ok": ok_cnt == len(ready), "completed": ok_cnt, "total": len(ready), "results": results}, indent=2))
+    if getattr(args, "notify", False) and ok_cnt > 0:
+        first_url = next((r.get("ext_explorer_url") for r in results if r.get("ext_explorer_url")), "")
+        tot_poa = format_micros_to_poa(sum(parse_poa_to_micros(str(t.get("taker_receives_poa") or "0"), allow_zero=True) for t in ready))
+        notify_process_completed(
+            f"Bought {format_poa_human(tot_poa)} POA ({ok_cnt}/{len(ready)} fill(s))",
+            summary=f"Delivered to {ready[0].get('taker_wallet')} · payment & fill submitted",
+            receipt=first_url,
+            preset="swaps",
+        )
+    return 0 if ok_cnt == len(ready) else 2
+
+
+def cmd_sc_takes_status(args: argparse.Namespace) -> int:
+    """List self-custody POA buys and optionally poll awaiting_receipt takes (>= 10s limit)."""
+    takes = list_sc_takes()
+    newly_ready: List[Dict[str, Any]] = []
+    if getattr(args, "poll", False):
+        for t in takes:
+            if t.get("stage") == "awaiting_receipt":
+                pr = poll_sc_take_receipt(t, min_interval_s=10)
+                if pr.get("status") == "receipt_ready":
+                    newly_ready.append(t)
+        if newly_ready and getattr(args, "notify", False):
+            _stage_sc_complete_pointer(newly_ready)
+            send_preset("receipt-ready", text=f"⚡ {len(newly_ready)} Seller Receipt(s) Verified!\n• Tap ✅ Complete Swap Take to pay & claim your POA:")
+
+    if getattr(args, "card", False):
+        active = [t for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")]
+        done = [t for t in takes if t.get("stage") == "fill_submitted"]
+        lines = [f"🛒 Self-Custody POA Buys ({len(active)} active · {len(done)} filled)"]
+        for t in takes[:8]:
+            st = str(t.get("stage") or "?")
+            icon = {"awaiting_receipt": "⏳", "receipt_ready": "⚡", "broadcast_sent": "📡", "fill_submitted": "✅", "voided": "🚫"}.get(st, "•")
+            lines.append(
+                f"{icon} {short_id(t['offer_id'], 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA "
+                f"for {t.get('want_amount')} {t.get('asset')} ({t.get('taker_wallet')}) — {st}"
+            )
+        if not takes:
+            lines.append("• No self-custody buy orders yet.")
+        print("\n".join(lines))
+        return 0
+    clean = [{k: v for k, v in t.items() if k not in ("signed_tx", "_path")} for t in takes]
+    print(json.dumps({"ok": True, "count": len(clean), "newly_ready": len(newly_ready), "takes": clean}, indent=2))
+    return 0
+
+
 def cmd_confirm_pending(args: argparse.Namespace) -> int:
-    """Execute the single active staged pending batch without exposing raw confirm tokens in shell argv."""
+    """Execute the active staged pending op/batch without exposing raw confirm tokens in shell argv."""
     op_filter = (getattr(args, "op", None) or "").strip() or None
     matches = _load_active_pending_batches(op=op_filter)
     if not matches:
-        print(json.dumps({"ok": False, "code": "NO_PENDING_BATCH", "error": "No unexpired pending batch found. Re-run --dry-run --notify first."}, indent=2))
+        print(json.dumps({"ok": False, "code": "NO_PENDING_BATCH", "error": "No unexpired pending action found. Re-run --dry-run --notify first."}, indent=2))
         return 2
     if len(matches) > 1 and not op_filter:
+        # Prefer newest staged action only if explicitly requested; otherwise fail closed with list of ops
         ops = [str(d.get("op")) for _, d in matches]
-        print(json.dumps({"ok": False, "code": "AMBIGUOUS_PENDING_BATCH", "ops": ops, "error": "Multiple pending batches active; pass --op <op>."}, indent=2))
+        print(json.dumps({"ok": False, "code": "AMBIGUOUS_PENDING_BATCH", "ops": ops, "error": "Multiple pending actions active; pass --op <op>."}, indent=2))
         return 2
     _, doc = matches[-1]
     op = str(doc.get("op") or "")
@@ -1745,6 +2605,77 @@ def cmd_confirm_pending(args: argparse.Namespace) -> int:
                 dry_run=False,
                 confirm=doc["confirm_token"],
                 confirm_pending=False,
+                notify=notify,
+            )
+        )
+    if op == "sc_swap_take":
+        return cmd_sc_swap_take(
+            argparse.Namespace(
+                offer=",".join(doc.get("offers") or []),
+                auto=False,
+                pair="SOL-solana",
+                count=len(doc.get("offers") or [1]),
+                max_price=None,
+                wallet=doc.get("wallet"),
+                from_crypto=doc.get("from_crypto"),
+                nonce_slot=None,
+                allow_recent_blockhash=bool(doc.get("allow_recent_blockhash", False)),
+                dry_run=False,
+                confirm=doc["confirm_token"],
+                notify=notify,
+            )
+        )
+    if op == "sc_take_complete":
+        offers = doc.get("offers") or []
+        return cmd_sc_take_complete(
+            argparse.Namespace(
+                offer=offers[0] if len(offers) == 1 else None,
+                dry_run=False,
+                confirm=doc["confirm_token"],
+                notify=notify,
+            )
+        )
+    if op == "sol_nonce_init":
+        from poaswap_wallet import cmd_nonce_init
+        return cmd_nonce_init(
+            argparse.Namespace(
+                alias=doc.get("alias"),
+                slot=int(doc.get("slot") or 0),
+                slots=int(doc.get("slots") or 2),
+                dry_run=False,
+                confirm=doc["confirm_token"],
+                notify=notify,
+            )
+        )
+    if op == "sc_swap_offer":
+        return cmd_sc_offer_create(
+            argparse.Namespace(
+                wallet=doc.get("wallet"),
+                amount=doc["amount"],
+                chain=doc["chain"],
+                asset=doc["asset"],
+                want_amount=doc["want_amount"],
+                to=doc.get("to"),
+                ttl=int(doc.get("ttl") or 86400),
+                memo=str(doc.get("memo") or ""),
+                nonce=None,
+                dry_run=False,
+                confirm=doc["confirm_token"],
+                notify=notify,
+            )
+        )
+    if op == "sc_chains_update":
+        return cmd_sc_chains_update(
+            argparse.Namespace(
+                wallet=doc.get("wallet"),
+                crypto_wallet=None,
+                chain=None,
+                chains_json=doc.get("chains_json"),
+                proofs_json=doc.get("proofs_json"),
+                allow_unverified=bool(doc.get("allow_unverified", False)),
+                nonce=None,
+                dry_run=False,
+                confirm=doc["confirm_token"],
                 notify=notify,
             )
         )
@@ -2199,8 +3130,37 @@ def main() -> int:
     p_sxb.add_argument("--confirm-pending", action="store_true", help="Consume staged token & items from ~/.poaswap/pending_cancels_batch.json")
     p_sxb.add_argument("--notify", action="store_true")
 
-    p_cpb = sub.add_parser("confirm-pending", help="Execute the single active staged pending batch after user taps Approve Batch")
-    p_cpb.add_argument("--op", default=None, choices=["sc_cancels_batch", "sc_offers_batch", "sc_chains_batch"])
+    p_sct = sub.add_parser("sc-swap-take", help="Buy POA with self-custody keys (receipt-before-broadcast via coord-req + durable nonce)")
+    p_sct.add_argument("--offer", default=None, help="64-hex offer id (or comma-separated up to 2)")
+    p_sct.add_argument("--auto", action="store_true", help="Auto-pick cheapest uncontested verified ask(s) on --pair")
+    p_sct.add_argument("--pair", default="SOL-solana")
+    p_sct.add_argument("--count", type=int, default=1, help="Number of offers to take with --auto (1..2)")
+    p_sct.add_argument("--max-price", type=float, default=None, help="Optional max price per 1M POA cap with --auto")
+    p_sct.add_argument("--wallet", default=None, help="Receiving PoA wallet alias (default k01)")
+    p_sct.add_argument("--from-crypto", default=None, help="Paying crypto wallet alias (default sol-main / evm-main)")
+    p_sct.add_argument("--nonce-slot", type=int, default=None, help="Explicit Solana durable nonce slot (0..9)")
+    p_sct.add_argument("--allow-recent-blockhash", action="store_true", help="Opt out of Solana durable nonce (not recommended)")
+    p_sct.add_argument("--dry-run", action="store_true")
+    p_sct.add_argument("--confirm", default=None)
+    p_sct.add_argument("--notify", action="store_true")
+
+    p_stc = sub.add_parser("sc-take-complete", help="Stage 2: verify maker receipt offline, broadcast payment ONCE & submit swap-fill")
+    p_stc.add_argument("--offer", default=None, help="Optional specific offer id (defaults to all receipt_ready takes)")
+    p_stc.add_argument("--dry-run", action="store_true")
+    p_stc.add_argument("--confirm", default=None)
+    p_stc.add_argument("--notify", action="store_true")
+
+    p_sts = sub.add_parser("sc-takes-status", help="Show active/completed self-custody POA buys (optional --poll)")
+    p_sts.add_argument("--poll", action="store_true", help="Poll minepoa /api/swap-receipt-read once (>= 10s throttle)")
+    p_sts.add_argument("--card", action="store_true")
+    p_sts.add_argument("--notify", action="store_true")
+
+    p_cpb = sub.add_parser("confirm-pending", help="Execute the active staged pending action/batch after user taps Approve")
+    p_cpb.add_argument(
+        "--op",
+        default=None,
+        choices=["sc_cancels_batch", "sc_offers_batch", "sc_chains_batch", "sc_swap_take", "sc_take_complete", "sol_nonce_init", "sc_swap_offer", "sc_chains_update"],
+    )
     p_cpb.add_argument("--delay", type=float, default=0.5)
     p_cpb.add_argument("--notify", action="store_true")
 
@@ -2245,6 +3205,9 @@ def main() -> int:
         "sc-chains-batch": cmd_sc_chains_batch,
         "sc-offers-batch": cmd_sc_offers_batch,
         "sc-cancels-batch": cmd_sc_cancels_batch,
+        "sc-swap-take": cmd_sc_swap_take,
+        "sc-take-complete": cmd_sc_take_complete,
+        "sc-takes-status": cmd_sc_takes_status,
         "confirm-pending": cmd_confirm_pending,
         "intent-post": cmd_intent_post,
         "intent-cancel": cmd_intent_cancel,

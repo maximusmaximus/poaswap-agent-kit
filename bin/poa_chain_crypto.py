@@ -35,6 +35,9 @@ from poa_crypto import b58decode, b58encode
 SOL_SYSTEM_PROGRAM = b"\x00" * 32
 SOL_TOKEN_PROGRAM = b58decode("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", expected_len=32)
 SOL_ATA_PROGRAM = b58decode("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", expected_len=32)
+SOL_SYSVAR_RECENT_BLOCKHASHES = b58decode("SysvarRecentB1ockHashes11111111111111111111", expected_len=32)
+SOL_SYSVAR_RENT = b58decode("SysvarRent111111111111111111111111111111111", expected_len=32)
+SOL_NONCE_ACCOUNT_SPACE = 80
 SOL_USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
 
 _ED25519_P = (1 << 255) - 19
@@ -252,6 +255,102 @@ def sol_ix_transfer(from_b58: str, to_b58: str, lamports: int) -> Dict[str, Any]
             (b58decode(to_b58, expected_len=32), False, True),
         ],
         "data": struct.pack("<IQ", 2, int(lamports)),
+    }
+
+
+def sol_derive_with_seed_address(base_b58: str, seed: str, owner: bytes = SOL_SYSTEM_PROGRAM) -> str:
+    """Deterministic Solana `createWithSeed` address = SHA-256(base || seed_utf8 || owner)."""
+    base_32 = b58decode(base_b58, expected_len=32)
+    seed_b = str(seed).encode("utf-8")
+    if not seed_b or len(seed_b) > 32:
+        raise ValueError("Solana createWithSeed seed must be 1..32 UTF-8 bytes")
+    if len(owner) != 32:
+        raise ValueError("owner pubkey must be 32 bytes")
+    return b58encode(hashlib.sha256(base_32 + seed_b + owner).digest())
+
+
+def sol_ix_create_account_with_seed(
+    from_b58: str,
+    new_account_b58: str,
+    base_b58: str,
+    seed: str,
+    lamports: int,
+    space: int = SOL_NONCE_ACCOUNT_SPACE,
+    owner: bytes = SOL_SYSTEM_PROGRAM,
+) -> Dict[str, Any]:
+    """SystemProgram::CreateAccountWithSeed (opcode 3) — needs only 1 signer when base == from."""
+    from_32 = b58decode(from_b58, expected_len=32)
+    new_32 = b58decode(new_account_b58, expected_len=32)
+    base_32 = b58decode(base_b58, expected_len=32)
+    seed_b = str(seed).encode("utf-8")
+    accounts = [(from_32, True, True), (new_32, False, True)]
+    if base_32 != from_32:
+        accounts.append((base_32, True, False))
+    return {
+        "program_id": SOL_SYSTEM_PROGRAM,
+        "accounts": accounts,
+        "data": struct.pack("<I", 3) + base_32 + struct.pack("<Q", len(seed_b)) + seed_b + struct.pack("<QQ", int(lamports), int(space)) + owner,
+    }
+
+
+def sol_ix_initialize_nonce_account(nonce_acc_b58: str, authority_b58: str) -> Dict[str, Any]:
+    """SystemProgram::InitializeNonceAccount (opcode 6)."""
+    return {
+        "program_id": SOL_SYSTEM_PROGRAM,
+        "accounts": [
+            (b58decode(nonce_acc_b58, expected_len=32), False, True),
+            (SOL_SYSVAR_RECENT_BLOCKHASHES, False, False),
+            (SOL_SYSVAR_RENT, False, False),
+        ],
+        "data": struct.pack("<I", 6) + b58decode(authority_b58, expected_len=32),
+    }
+
+
+def sol_ix_advance_nonce_account(nonce_acc_b58: str, authority_b58: str) -> Dict[str, Any]:
+    """SystemProgram::AdvanceNonceAccount (opcode 4) — MUST be instruction #0 of durable-nonce tx."""
+    return {
+        "program_id": SOL_SYSTEM_PROGRAM,
+        "accounts": [
+            (b58decode(nonce_acc_b58, expected_len=32), False, True),
+            (SOL_SYSVAR_RECENT_BLOCKHASHES, False, False),
+            (b58decode(authority_b58, expected_len=32), True, False),
+        ],
+        "data": struct.pack("<I", 4),
+    }
+
+
+def sol_ix_withdraw_nonce_account(nonce_acc_b58: str, to_b58: str, authority_b58: str, lamports: int) -> Dict[str, Any]:
+    """SystemProgram::WithdrawNonceAccount (opcode 5) — reclaims rent-exempt SOL from durable nonce account."""
+    if lamports <= 0:
+        raise ValueError("lamports must be > 0")
+    return {
+        "program_id": SOL_SYSTEM_PROGRAM,
+        "accounts": [
+            (b58decode(nonce_acc_b58, expected_len=32), False, True),
+            (b58decode(to_b58, expected_len=32), False, True),
+            (SOL_SYSVAR_RECENT_BLOCKHASHES, False, False),
+            (SOL_SYSVAR_RENT, False, False),
+            (b58decode(authority_b58, expected_len=32), True, False),
+        ],
+        "data": struct.pack("<IQ", 5, int(lamports)),
+    }
+
+
+def sol_parse_nonce_account(raw_bytes: bytes) -> Dict[str, Any]:
+    """Decode an 80-byte on-chain Solana NonceAccount into version, state, authority, and durable nonce hash."""
+    if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) < SOL_NONCE_ACCOUNT_SPACE:
+        raise ValueError(f"Expected >= {SOL_NONCE_ACCOUNT_SPACE} bytes for Solana NonceAccount")
+    version, state = struct.unpack_from("<II", raw_bytes, 0)
+    authority = b58encode(bytes(raw_bytes[8:40]))
+    nonce_hash = b58encode(bytes(raw_bytes[40:72]))
+    lamports_per_sig = struct.unpack_from("<Q", raw_bytes, 72)[0]
+    return {
+        "version": int(version),
+        "state": int(state),
+        "initialized": int(state) == 1,
+        "authority": authority,
+        "nonce_hash": nonce_hash,
+        "lamports_per_signature": int(lamports_per_sig),
     }
 
 

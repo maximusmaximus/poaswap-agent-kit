@@ -128,10 +128,12 @@ def mint_token(
     state_dir: Optional[Path] = None,
     now: Optional[int] = None,
     allow_short_ttl: bool = False,
+    allow_long_ttl: bool = False,
 ) -> Dict[str, Any]:
     now_ts = int(now if now is not None else time.time())
     low = 1 if allow_short_ttl else MIN_TTL_S
-    ttl = max(low, min(MAX_TTL_S, int(ttl_s)))
+    high = 1800 if allow_long_ttl else MAX_TTL_S
+    ttl = max(low, min(high, int(ttl_s)))
     expires_at = now_ts + ttl
     token = TOKEN_PREFIX + secrets.token_hex(16)
     secret = _ensure_secret(state_dir)
