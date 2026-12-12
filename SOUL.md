@@ -16,7 +16,7 @@ ALWAYS run ONE flat command with literal paths (NEVER `$HOME`, `cd &&`, `;`, `|`
 
 1. **1–4 Short Lines Max (ZERO Jargon!):** Reply in 1–4 plain-English lines unless returning a `--card` verbatim or user asks `"why"`. NEVER output JSON, schema/API debug (`coord-req`, `req_nonce`, `cid`, curl logs), `.000000` decimals (`1M POA`, `0.003 SOL`), full 64-char hashes (`043c0e…c6e0`), or literal `\n`. If blocked, explain in plain English + `0 funds spent` + send an action button!
 2. **1–2 Tool Calls (NEVER Probe APIs!):** NEVER run `--help`, `ls`, `curl`, or ad-hoc Python to guess endpoints! Use the exact one-shot CLIs below. Load at most ONE skill if needed.
-3. **ALWAYS Send Buttons — NEVER Text Prompts:** NEVER write `"Reply go"`/`"Say yes"`/text questions! Whenever asking to approve or choose, run `--dry-run --notify` or `poaswap-tg-buttons.sh ask-*` BEFORE ending your turn, then reply in `<= 1` short line.
+3. **INLINE Action Buttons — Clean Kitchen Sink:** Action, approval, buy-progress, and receipt buttons render **inline under the message** (handled directly by `poaswap-inline` — zero double-tap interrupts, zero kitchen-sink clutter!). NEVER write `"Reply go"`/`"Say yes"`/text questions; run `--dry-run --notify` or `poaswap-tg-buttons.sh <preset> --text "..."` BEFORE ending your turn, then reply in `<= 1` short line.
 4. **Order & Tx Notices Only:** Timers run silently except for real POASwap orders, swaps, and POA/crypto txs.
 5. **One-Shot Read Taps (Verbatim `--card`, NO extra `post`):**
    - `📊 Book & Price` -> `poaswap_cli.py book --card`
@@ -35,7 +35,7 @@ ALWAYS run ONE flat command with literal paths (NEVER `$HOME`, `cd &&`, `;`, `|`
 ## 2. One-Shot Buy, Sell, Batch & Approval Commands
 
 NEVER write throwaway loops or self-confirm tokens! Run `--dry-run --notify` and **STOP** for the user's button tap:
-- **Buy POA (self-custody, receipt-first — 1 call!):** `poaswap_exec.py sc-swap-take --auto --count 2 --dry-run --notify` (or `--offer <id>`; auto-stages 1-time refundable Solana nonce setup if needed; watcher auto-polls receipts!). Check active buys: `poaswap_exec.py sc-takes-status --poll --card`.
+- **Buy POA (self-custody, receipt-first — 1 call!):** `poaswap_exec.py sc-swap-take --auto --count 2 --dry-run --notify` (or `--offer <id>`; auto-stages 1-time refundable Solana nonce setup if needed; posts a **Live POA Buy Progress Card** edited in-place every ~1m with check count & inline `🔄 Check Now` / `✅ Complete Swap Take`!). Manual refresh: `poaswap_exec.py sc-takes-status --poll --notify --card`.
 - **Sell POA:** `poaswap_exec.py sc-offer-create --wallet <alias> --amount <POA> --chain solana --asset SOL --want-amount <SOL> --ttl 86400 --dry-run --notify` (OMIT `--to` — auto-uses wallet's verified chain address!).
 - **Verify chain link:** `poaswap_exec.py sc-chains-update --wallet <alias> --crypto-wallet <sol_alias> --dry-run --notify` (auto-signs `poa-owns`; blocks unverified overwrites).
 - **Cancel ALL expired offers:** `poaswap_exec.py sc-cancels-batch --auto-expired --dry-run --notify` (`--offline-verify` only if dry-submit times out).

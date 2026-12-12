@@ -220,6 +220,14 @@ PRESETS: Dict[str, Tuple[str, List[List[Dict[str, str]]], bool, bool]] = {
         False,
         True,
     ),
+    "sc-take-progress": (
+        "⏳ Live POA Buy Progress:",
+        [
+            [{"text": "🔄 Check Now"}, {"text": "📊 Book & Price"}],
+        ],
+        False,
+        True,
+    ),
     "site-tools": (
         "⚙️ POASwap.io Site Tools & Intelligence — choose an action:",
         [
@@ -491,6 +499,46 @@ def send_telegram(
     return last_resp
 
 
+# Native inline keyboards attached directly to action/confirmation messages (keeps the persistent
+# bottom Kitchen Sink clean & prevents double-tap interruptions via `poaswap-inline` plugin!).
+INLINE_ACTION_PRESETS: Dict[str, List[List[Dict[str, str]]]] = {
+    "confirm-swap": [
+        [{"text": "✅ Approve Swap", "callback_data": "psw:confirm:swap"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [{"text": "🛒 Active Buys", "callback_data": "psw:takes_poll"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+    ],
+    "confirm-crypto-tx": [
+        [{"text": "✅ Approve Crypto Tx", "callback_data": "psw:confirm:crypto"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [{"text": "💳 Wallet Balances", "callback_data": "psw:balances"}],
+    ],
+    "confirm-batch": [
+        [{"text": "✅ Approve Batch", "callback_data": "psw:confirm:batch"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [{"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+    ],
+    "confirm-key": [
+        [{"text": "🔑 Approve Key Action", "callback_data": "psw:confirm:key"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [{"text": "🔗 Chains Status", "callback_data": "psw:chains"}],
+    ],
+    "confirm-spend": [
+        [{"text": "✅ Approve Spend", "callback_data": "psw:confirm:spend"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [{"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+    ],
+    "receipt-ready": [
+        [{"text": "✅ Complete Swap Take", "callback_data": "psw:confirm:sc_take_complete"}, {"text": "🔄 Check Status", "callback_data": "psw:takes_poll"}],
+        [{"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+    ],
+    "expired-offers": [
+        [{"text": "🧹 Cancel Expired Offers", "callback_data": "psw:stage_cancels"}, {"text": "📜 My Swaps", "callback_data": "psw:my_swaps"}],
+    ],
+    "swaps": [
+        [{"text": "⚡ Buy Cheapest 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+        [{"text": "🧹 Cancel Expired Offers", "callback_data": "psw:stage_cancels"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
+    ],
+    "sc-take-progress": [
+        [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
+    ],
+}
+
+
 def build_keyboard_markup(
     rows: List[List[Dict[str, str]]],
     *,
@@ -503,6 +551,79 @@ def build_keyboard_markup(
         "is_persistent": bool(is_persistent),
         "one_time_keyboard": bool(one_time_keyboard),
     }
+
+
+def build_inline_markup(rows: List[List[Dict[str, str]]]) -> Dict[str, Any]:
+    clean_rows: List[List[Dict[str, str]]] = []
+    for row in rows:
+        btns: List[Dict[str, str]] = []
+        for b in row:
+            txt = str(b.get("text") or "").strip()[:48]
+            if not txt:
+                continue
+            if b.get("url"):
+                btns.append({"text": txt, "url": str(b["url"])})
+            elif b.get("callback_data"):
+                btns.append({"text": txt, "callback_data": str(b["callback_data"])[:64]})
+        if btns:
+            clean_rows.append(btns)
+    return {"inline_keyboard": clean_rows}
+
+
+def send_inline(
+    text: str,
+    inline_rows: List[List[Dict[str, str]]],
+    *,
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    silent: bool = False,
+    parse_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    return send_telegram(
+        text,
+        reply_markup=build_inline_markup(inline_rows) if inline_rows else None,
+        bot_token=bot_token,
+        chat_id=chat_id,
+        silent=silent,
+        parse_mode=parse_mode,
+    )
+
+
+def edit_telegram_message(
+    message_id: int,
+    text: str,
+    *,
+    inline_rows: Optional[List[List[Dict[str, str]]]] = None,
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    parse_mode: Optional[str] = None,
+) -> Dict[str, Any]:
+    tok, cid = resolve_telegram_config(bot_token, chat_id)
+    clean_text = unescape_text(text)[:MAX_TG_LEN]
+    if not tok:
+        return {"ok": False, "skipped": True, "reason": "TELEGRAM_BOT_TOKEN not configured yet", "preview": clean_text}
+    payload: Dict[str, Any] = {
+        "chat_id": cid,
+        "message_id": int(message_id),
+        "text": clean_text,
+        "disable_web_page_preview": True,
+    }
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    if inline_rows is not None:
+        payload["reply_markup"] = build_inline_markup(inline_rows)
+    code, resp, _ = http_request_json(
+        "POST",
+        f"https://api.telegram.org/bot{tok}/editMessageText",
+        body=payload,
+        timeout=12.0,
+    )
+    if code == 200 and isinstance(resp, dict):
+        return resp
+    err_s = json.dumps(resp) if isinstance(resp, dict) else str(resp)
+    if "message is not modified" in err_s.lower():
+        return {"ok": True, "unchanged": True, "result": {"message_id": int(message_id)}}
+    return {"ok": False, "status": code, "error": redact_secrets(err_s[:300])}
 
 
 def send_preset(
@@ -550,6 +671,14 @@ def send_preset(
             "reason": "Skipped bare 'post' call without --text (persistent kitchen-sink keyboard stays pinned).",
         }
     default_text, kb, persist, one_time = PRESETS[preset]
+    if preset in INLINE_ACTION_PRESETS:
+        return send_inline(
+            text or default_text,
+            INLINE_ACTION_PRESETS[preset],
+            bot_token=bot_token,
+            chat_id=chat_id,
+            silent=silent,
+        )
     return send_telegram(
         text or default_text,
         reply_markup=build_keyboard_markup(kb, is_persistent=persist, one_time_keyboard=one_time),

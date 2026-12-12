@@ -143,16 +143,18 @@ PYEOF
   fi
 fi
 
-if [ -d "$PROFILE_DIR" ] && echo "$CHANGED_FILES" | grep -q '^config/config\.template\.yaml'; then
-  CHAT_ID="$(grep -E '^TELEGRAM_HOME_CHANNEL=' "$PROFILE_DIR/.env" 2>/dev/null | head -n1 | cut -d= -f2- || echo '')"
-  CID_EFF="${CHAT_ID:-REPLACE_ME_TELEGRAM_CHAT_ID}"
-  "$PY_BIN" - "$REPO_DIR/config/config.template.yaml" "$PROFILE_DIR/config.yaml" "$CID_EFF" "$REPO_DIR" << 'PYEOF'
+if [ -d "$PROFILE_DIR" ] && (echo "$CHANGED_FILES" | grep -qE '^(config/config\.template\.yaml|hermes_plugin/)' || [ "$FORCE_SYNC" -eq 1 ]); then
+  if echo "$CHANGED_FILES" | grep -q '^config/config\.template\.yaml' || [ "$FORCE_SYNC" -eq 1 ]; then
+    CHAT_ID="$(grep -E '^TELEGRAM_HOME_CHANNEL=' "$PROFILE_DIR/.env" 2>/dev/null | head -n1 | cut -d= -f2- || echo '')"
+    CID_EFF="${CHAT_ID:-REPLACE_ME_TELEGRAM_CHAT_ID}"
+    "$PY_BIN" - "$REPO_DIR/config/config.template.yaml" "$PROFILE_DIR/config.yaml" "$CID_EFF" "$REPO_DIR" << 'PYEOF'
 import sys, pathlib
 src, dst, cid, repo_dir = sys.argv[1:5]
 txt = pathlib.Path(src).read_text(encoding="utf-8").replace("__TELEGRAM_CHAT_ID__", cid).replace("__REPO_DIR__", repo_dir)
 pathlib.Path(dst).write_text(txt, encoding="utf-8", newline="\n")
 PYEOF
-  chmod 600 "$PROFILE_DIR/config.yaml"
+    chmod 600 "$PROFILE_DIR/config.yaml"
+  fi
   if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled hermes-gateway.service >/dev/null 2>&1; then
     systemctl --user restart hermes-gateway.service >/dev/null 2>&1 || true
     RESTARTED_GW="yes"

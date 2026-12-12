@@ -118,6 +118,13 @@ for sk_src in sorted((repo / "skills").iterdir()):
             shutil.copy2(src_file, out_f)
 PYEOF
   rm -f "$PROFILE_DIR/.skills_prompt_snapshot.json"
+  if [ -d "$REPO_DIR/hermes_plugin/poaswap-inline" ]; then
+    mkdir -p "$HOME/.hermes/plugins"
+    ln -sfn "$REPO_DIR/hermes_plugin/poaswap-inline" "$HOME/.hermes/plugins/poaswap-inline"
+    if [ -x "$HERMES_BIN" ]; then
+      "$HERMES_BIN" plugins enable poaswap-inline >/dev/null 2>&1 || true
+    fi
+  fi
 }
 
 install_systemd_units() {

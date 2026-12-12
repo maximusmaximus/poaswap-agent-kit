@@ -6,9 +6,9 @@ description: "Clean mobile Telegram formatting for POASWAP-AGENT: pre-formatted 
 # `poaswap-telegram-ux` — Clean Mobile Cards, Kitchen Sink Buttons & Lifecycle Updates
 
 Three ironclad rules:
-1. **Use Built-In `--card` Outputs Verbatim:** Return `--card` output directly — NEVER rewrite structured cards into dense prose paragraphs or wrap wallet lists in inline backticks.
-2. **Status + ETA ONLY on Process Updates (1–2 lines max):** Never write essays or technical post-mortems unless the user asks `"why"` or `"details"`.
-3. **Never Call `poaswap-tg-buttons.sh post` Without `--text`:** The persistent 8-button Kitchen Sink menu stays pinned at the bottom of Telegram; bare `post` calls are physically skipped to prevent orphan `"What next?"` spam.
+1. **Inline Action Buttons, Clean Kitchen Sink:** Confirmation, receipt-ready, buy-progress, expired-offers, and swap action presets (`confirm-*`, `receipt-ready`, `swaps`, `expired-offers`, `sc-take-progress`) automatically send **inline keyboards (`psw:*`) directly under the message** — handled natively by the `poaswap-inline` plugin with per-message double-tap locks and zero LLM tokens! The persistent bottom Kitchen Sink (`ReplyKeyboardMarkup`) stays clean for top-level navigation only.
+2. **Live In-Place Progress Cards (`editMessageText`):** Long-running waits (like self-custody POA buys awaiting seller receipts) edit a single Telegram progress card in-place on every watcher tick (`Check #N · Last checked HH:MM:SS · ~Xm left`) with an inline `🔄 Check Now` button — zero spam, full visibility!
+3. **Use Built-In `--card` Outputs Verbatim & Never Call Bare `post`:** Return `--card` output directly (1–4 lines max elsewhere). Bare `post` calls without `--text` are physically skipped.
 
 ## 1. Clean Mobile Card Commands
 

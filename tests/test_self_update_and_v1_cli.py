@@ -768,6 +768,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                      mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
                      mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_http), \
                      mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}), \
+                     mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True, "mocked": True}), \
                      contextlib.redirect_stdout(buf_reg):
                     rc_reg = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_swap_take", delay=0.0, notify=True))
                 self.assertEqual(rc_reg, 0)
@@ -782,7 +783,8 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     poaswap_exec,
                     "http_request_json",
                     return_value=(200, {"receipt_ready": True, "recv_sig": rsig, "receipt_msg": rmsg, "signer": seller_sol["address"], "hold_until": 2999999999}, {}),
-                ), mock.patch.object(poaswap_watch, "send_preset", return_value={"ok": True}):
+                ), mock.patch.object(poaswap_watch, "send_preset", return_value={"ok": True}), \
+                   mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True, "mocked": True}):
                     w_rep = poaswap_watch.process_sc_takes({"swaps": {}})
                 self.assertEqual(w_rep["receipt_ready"], 1)
 
@@ -802,11 +804,84 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                      mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(7, 1797019999, ["2" * 64])), \
                      mock.patch.object(poaswap_exec, "sign_and_submit_with_nonce_heal", side_effect=_fake_fill_submit), \
                      mock.patch.object(poaswap_exec, "notify_process_completed", return_value={"ok": True}), \
+                     mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True, "mocked": True}), \
                      mock.patch("time.sleep", return_value=None), \
                      contextlib.redirect_stdout(buf_done):
                     rc_done = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_take_complete", delay=0.0, notify=True))
                 self.assertEqual(rc_done, 0)
                 self.assertEqual(poaswap_exec.list_sc_takes()[0]["stage"], "fill_submitted")
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_inline_action_presets_live_progress_card_and_plugin_callbacks(self) -> None:
+        import importlib.util
+        import poaswap_notify
+
+        captured: list = []
+
+        def _fake_send(text, **kw):
+            captured.append((text, kw.get("reply_markup")))
+            return {"ok": True, "result": {"message_id": 777}}
+
+        with mock.patch.object(poaswap_notify, "send_telegram", side_effect=_fake_send):
+            poaswap_notify.send_preset("confirm-swap", text="Buy 1M POA")
+            poaswap_notify.send_preset("receipt-ready", text="Receipt verified")
+            poaswap_notify.send_preset("swaps", text="Swap actions")
+            poaswap_notify.send_preset("kitchen-sink")
+
+        self.assertIn("inline_keyboard", captured[0][1])
+        self.assertNotIn("keyboard", captured[0][1])
+        self.assertIn("inline_keyboard", captured[1][1])
+        self.assertIn("inline_keyboard", captured[2][1])
+        self.assertIn("keyboard", captured[3][1])
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                poaswap_exec.save_sc_take(
+                    {
+                        "offer_id": "a" * 64,
+                        "ref": "ref111111111111",
+                        "stage": "awaiting_receipt",
+                        "taker_wallet": "k01",
+                        "taker_receives_poa": "990000.000000",
+                        "want_amount": "0.003",
+                        "asset": "SOL",
+                        "nonce_slot": 0,
+                        "broadcast": False,
+                        "hold_s": 1800,
+                        "created_at": 1_800_000_000,
+                    }
+                )
+                edits: list = []
+                sends: list = []
+                with mock.patch.object(poaswap_exec, "send_inline", side_effect=lambda txt, rows, **kw: sends.append((txt, rows)) or {"ok": True, "result": {"message_id": 901}}), \
+                     mock.patch.object(poaswap_exec, "edit_telegram_message", side_effect=lambda mid, txt, **kw: edits.append((mid, txt, kw.get("inline_rows"))) or {"ok": True, "result": {"message_id": mid}}):
+                    r1 = poaswap_exec.upsert_sc_takes_progress_card(increment_check=False)
+                    r2 = poaswap_exec.upsert_sc_takes_progress_card(increment_check=True)
+                    r3 = poaswap_exec.upsert_sc_takes_progress_card(increment_check=True)
+                self.assertEqual(r1["message_id"], 901)
+                self.assertEqual(len(sends), 1)
+                self.assertEqual(len(edits), 2)
+                self.assertIn("Check #2", edits[-1][1])
+
+                plug_path = REPO_ROOT / "hermes_plugin" / "poaswap-inline" / "__init__.py"
+                spec = importlib.util.spec_from_file_location("poaswap_inline_kit_test", plug_path)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
+                res_cancel = mod._execute_psw_action("psw:cancel")
+                self.assertTrue(res_cancel["ok"])
+                self.assertIn("0 funds spent", res_cancel["text"])
+
+                with mock.patch.object(poaswap_exec, "poll_sc_take_receipt", return_value={"status": "awaiting_receipt"}):
+                    res_poll = mod._execute_psw_action("psw:takes_poll", message_id=901)
+                self.assertTrue(res_poll["ok"])
+                self.assertIn("Check #3", res_poll["text"])
             finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)

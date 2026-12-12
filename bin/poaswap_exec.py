@@ -81,10 +81,12 @@ from poaswap_keys import (
     submit_ledger_tx,
 )
 from poaswap_notify import (
+    edit_telegram_message,
     notify_process_completed,
     notify_process_failed,
     notify_process_in_flight,
     notify_process_started,
+    send_inline,
     send_preset,
 )
 
@@ -1743,6 +1745,137 @@ def sc_takes_dir(state_dir: Optional[Path] = None) -> Path:
     return d
 
 
+def _sc_progress_card_path(state_dir: Optional[Path] = None) -> Path:
+    return sc_takes_dir(state_dir) / "progress_card.json"
+
+
+def render_sc_takes_progress_card(
+    takes: List[Dict[str, Any]],
+    *,
+    check_count: int = 0,
+    now_ts: Optional[int] = None,
+) -> Tuple[str, List[List[Dict[str, str]]], bool]:
+    """
+    Build a concise, plain-English Live POA Buy Progress Card + inline action buttons.
+    Returns `(text, inline_rows, has_active)`.
+    """
+    now_s = int(now_ts if now_ts is not None else time.time())
+    active = [t for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")]
+    ready = [t for t in active if t.get("stage") == "receipt_ready"]
+    recent_done = [
+        t for t in takes
+        if t.get("stage") in ("fill_submitted", "voided") and (now_s - int(t.get("updated_at") or 0)) <= 3600
+    ]
+    ts_str = time.strftime("%H:%M:%S", time.localtime(now_s))
+
+    if not active:
+        filled_n = sum(1 for t in recent_done if t.get("stage") == "fill_submitted")
+        void_n = sum(1 for t in recent_done if t.get("stage") == "voided")
+        lines = [f"✅ Live POA Buy Progress — No Active Waits ({filled_n} filled · {void_n} expired)"]
+        for t in recent_done[:4]:
+            ic = "✅" if t.get("stage") == "fill_submitted" else "🚫"
+            lines.append(f"{ic} {short_id(t['offer_id'], 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — {t.get('stage')}")
+        lines.append(f"• Updated {ts_str}")
+        rows = [
+            [{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+        ]
+        return "\n".join(lines), rows, False
+
+    unpaid = sum(1 for t in active if not t.get("broadcast"))
+    head_icon = "⚡" if ready else "⏳"
+    spend_note = f"0 {active[0].get('asset', 'SOL')} spent yet" if unpaid == len(active) else "payment sent"
+    lines = [f"{head_icon} Live POA Buy Progress ({len(active)} active · {spend_note})"]
+    for idx_t, t in enumerate(sorted(active, key=lambda r: int(r.get("created_at") or 0)), 1):
+        st = str(t.get("stage") or "?")
+        oid = short_id(str(t.get("offer_id") or ""), 6, 4)
+        poa_s = format_poa_human(t.get("taker_receives_poa"))
+        pay_s = f"{t.get('want_amount')} {t.get('asset')}"
+        if st == "receipt_ready":
+            rem_m = max(0, (int(t.get("hold_until") or (now_s + 1800)) - now_s) // 60)
+            st_lbl = f"⚡ Seller receipt verified! (~{rem_m}m to complete)"
+        elif st == "broadcast_sent":
+            st_lbl = "📡 Payment sent — submitting POA fill"
+        else:
+            age_s = max(0, now_s - int(t.get("created_at") or now_s))
+            rem_m = max(0, (int(t.get("hold_s") or 1800) - age_s) // 60)
+            st_lbl = f"Waiting on seller receipt · ~{rem_m}m left"
+        slot_s = f" · slot {t['nonce_slot']}" if t.get("nonce_slot") is not None else ""
+        lines.append(f"• #{idx_t} {oid}: {poa_s} POA ({pay_s}{slot_s}) — {st_lbl}")
+
+    chk_s = f"Check #{check_count} · " if check_count > 0 else ""
+    lines.append(f"• {chk_s}Last checked {ts_str} (auto-checks every ~1m)")
+    if ready:
+        rows = [
+            [{"text": "✅ Complete Swap Take", "callback_data": "psw:confirm:sc_take_complete"}, {"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}],
+            [{"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        ]
+    else:
+        rows = [
+            [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
+        ]
+    return "\n".join(lines), rows, True
+
+
+def upsert_sc_takes_progress_card(
+    *,
+    increment_check: bool = False,
+    force_new: bool = False,
+    silent: bool = True,
+    state_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Create or edit-in-place the single Live POA Buy Progress Card in Telegram (zero spam!).
+    """
+    p_path = _sc_progress_card_path(state_dir)
+    meta: Dict[str, Any] = {}
+    if p_path.is_file():
+        try:
+            loaded = json.loads(p_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                meta = loaded
+        except Exception:
+            meta = {}
+
+    takes = list_sc_takes(state_dir)
+    has_existing = bool(meta.get("message_id"))
+    active_cnt = sum(1 for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent"))
+    if active_cnt == 0 and not has_existing:
+        return {"ok": True, "skipped": True}
+
+    now_s = int(time.time())
+    chk = int(meta.get("check_count") or 0) + (1 if increment_check else 0)
+    text, rows, has_active = render_sc_takes_progress_card(takes, check_count=chk, now_ts=now_s)
+
+    msg_id = None if force_new else meta.get("message_id")
+    res: Dict[str, Any] = {"ok": False}
+    if msg_id:
+        res = edit_telegram_message(int(msg_id), text, inline_rows=rows)
+        if not res.get("ok") and not res.get("skipped"):
+            # Fallback to sending a fresh card if the previous message was deleted
+            msg_id = None
+    if not msg_id:
+        res = send_inline(text, rows, silent=silent)
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            msg_id = res["result"].get("message_id")
+
+    if has_active and msg_id:
+        _atomic_write_state(
+            p_path,
+            {
+                "message_id": int(msg_id),
+                "check_count": chk,
+                "last_checked_at": now_s,
+                "created_at": int(meta.get("created_at") or now_s),
+            },
+        )
+    elif not has_active:
+        try:
+            p_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+    return {"ok": bool(res.get("ok")), "message_id": msg_id, "check_count": chk, "active": active_cnt}
+
+
 def _sc_take_path(offer_id: str, ref: str, state_dir: Optional[Path] = None) -> Path:
     oid = re.sub(r"[^0-9a-f]", "", str(offer_id or "").lower())[:12] or "offer"
     rf = re.sub(r"[^A-Za-z0-9]", "", str(ref or ""))[:12] or "ref"
@@ -2322,14 +2455,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 ),
             )
         else:
-            send_preset(
-                "swaps",
-                text=(
-                    f"⏳ {ok_cnt} POA Buy Order(s) Registered (0 {offers_info[0]['want_asset']} Sent Yet)\n"
-                    f"• Waiting for seller's signed release receipt (background watcher checks every ~1m).\n"
-                    f"• You'll get a ✅ Complete Swap Take button the moment it arrives."
-                ),
-            )
+            upsert_sc_takes_progress_card(increment_check=False, force_new=False, silent=False)
     return 0 if ok_cnt == len(offers_info) else 2
 
 
@@ -2501,6 +2627,7 @@ def cmd_sc_take_complete(args: argparse.Namespace) -> int:
 
     print(json.dumps({"ok": ok_cnt == len(ready), "completed": ok_cnt, "total": len(ready), "results": results}, indent=2))
     if getattr(args, "notify", False) and ok_cnt > 0:
+        upsert_sc_takes_progress_card(increment_check=False, silent=True)
         first_url = next((r.get("ext_explorer_url") for r in results if r.get("ext_explorer_url")), "")
         tot_poa = format_micros_to_poa(sum(parse_poa_to_micros(str(t.get("taker_receives_poa") or "0"), allow_zero=True) for t in ready))
         notify_process_completed(
@@ -2516,33 +2643,30 @@ def cmd_sc_takes_status(args: argparse.Namespace) -> int:
     """List self-custody POA buys and optionally poll awaiting_receipt takes (>= 10s limit)."""
     takes = list_sc_takes()
     newly_ready: List[Dict[str, Any]] = []
+    polled_any = False
     if getattr(args, "poll", False):
         for t in takes:
             if t.get("stage") == "awaiting_receipt":
                 pr = poll_sc_take_receipt(t, min_interval_s=10)
+                if pr.get("status") != "throttled":
+                    polled_any = True
                 if pr.get("status") == "receipt_ready":
                     newly_ready.append(t)
+        if getattr(args, "notify", False):
+            upsert_sc_takes_progress_card(increment_check=polled_any, silent=True)
         if newly_ready and getattr(args, "notify", False):
             _stage_sc_complete_pointer(newly_ready)
             send_preset("receipt-ready", text=f"⚡ {len(newly_ready)} Seller Receipt(s) Verified!\n• Tap ✅ Complete Swap Take to pay & claim your POA:")
 
     if getattr(args, "card", False):
-        active = [t for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")]
-        done = [t for t in takes if t.get("stage") == "fill_submitted"]
-        lines = [f"🛒 Self-Custody POA Buys ({len(active)} active · {len(done)} filled)"]
-        for t in takes[:8]:
-            st = str(t.get("stage") or "?")
-            icon = {"awaiting_receipt": "⏳", "receipt_ready": "⚡", "broadcast_sent": "📡", "fill_submitted": "✅", "voided": "🚫"}.get(st, "•")
-            lines.append(
-                f"{icon} {short_id(t['offer_id'], 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA "
-                f"for {t.get('want_amount')} {t.get('asset')} ({t.get('taker_wallet')}) — {st}"
-            )
-        if not takes:
-            lines.append("• No self-custody buy orders yet.")
-        print("\n".join(lines))
+        text, _, _ = render_sc_takes_progress_card(takes)
+        print(text)
         return 0
-    clean = [{k: v for k, v in t.items() if k not in ("signed_tx", "_path")} for t in takes]
-    print(json.dumps({"ok": True, "count": len(clean), "newly_ready": len(newly_ready), "takes": clean}, indent=2))
+    clean = [
+        {k: t.get(k) for k in ("offer_id", "stage", "taker_wallet", "taker_receives_poa", "want_amount", "asset", "nonce_slot", "broadcast", "hold_s", "created_at", "last_receipt_poll_ts", "fill_txid", "ext_explorer_url") if t.get(k) is not None}
+        for t in takes
+    ]
+    print(json.dumps({"ok": True, "count": len(clean), "newly_ready": len(newly_ready), "takes": clean}, separators=(",", ":")))
     return 0
 
 

@@ -335,7 +335,13 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
     verify maker receipts cryptographically offline, stage 1-tap `pending_sc_complete.json`, and
     send `receipt-ready` Telegram buttons (or clean 0-SOL-spent voided alerts).
     """
-    from poaswap_exec import _stage_sc_complete_pointer, list_sc_takes, poll_sc_take_receipt, save_sc_take
+    from poaswap_exec import (
+        _stage_sc_complete_pointer,
+        list_sc_takes,
+        poll_sc_take_receipt,
+        save_sc_take,
+        upsert_sc_takes_progress_card,
+    )
 
     takes = list_sc_takes()
     if not takes:
@@ -372,6 +378,11 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
 
     if newly_ready:
         _stage_sc_complete_pointer(newly_ready, ttl_s=1800)
+
+    if checked > 0 or newly_ready or voided > 0:
+        upsert_sc_takes_progress_card(increment_check=(checked > 0), silent=True)
+
+    if newly_ready:
         lines = [f"⚡ Seller Receipt Verified ({len(newly_ready)} POA buy(s) ready!)"]
         for t in newly_ready[:4]:
             lines.append(

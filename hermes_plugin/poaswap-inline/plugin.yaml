@@ -1,0 +1,4 @@
+name: poaswap-inline
+version: 1.0.0
+description: "Native inline Telegram callback buttons (psw:*) for POASWAP-AGENT: double-tap-proof 1-tap approvals, live in-place buy progress refresh, and zero-LLM-token action cards."
+author: "POASWAP-AGENT"

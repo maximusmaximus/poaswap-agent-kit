@@ -84,13 +84,16 @@ auxiliary:
 compression:
   enabled: true
   progress_notices: false
-  threshold: 0.25
-  threshold_tokens: 24000
-  target_ratio: 0.20
-  protect_last_n: 4
-  proactive_prune_tokens: 18000
-  micro_compact: true
-  max_attempts: 1
+  threshold: 0.50
+  threshold_tokens: 80000
+  tail_mode: lean
+  target_ratio: 0.15
+  protect_last_n: 8
+  proactive_prune_tokens: 48000
+  proactive_prune_min_result_chars: 4000
+  proactive_prune_min_reclaim_tokens: 4096
+  micro_compact: false
+  max_attempts: 2
   context_timeout_seconds: 35
   context_total_ceiling_seconds: 45
 
@@ -141,6 +144,8 @@ terminal:
 
 display:
   compact: true
+  busy_input_mode: queue
+  busy_text_mode: queue
   interim_assistant_messages: false
   turn_completion_explainer: false
   turn_summary: false
