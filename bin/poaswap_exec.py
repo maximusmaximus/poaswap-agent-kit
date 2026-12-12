@@ -2310,7 +2310,15 @@ def _inspect_live_offer_for_take(offer_id: str) -> Dict[str, Any]:
     oid = str(offer_id or "").strip().lower()
     if not re.match(r"^[0-9a-f]{64}$", oid):
         raise ValueError(f"Invalid 64-hex offer id: {offer_id!r}")
-    c_sw, sw, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swaps/{oid}", timeout=15.0)
+    c_sw, sw = 0, None
+    for attempt in range(2):
+        c_sw, sw, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swaps/{oid}", timeout=15.0)
+        if c_sw == 200 and isinstance(sw, dict):
+            break
+        if c_sw in (0, 429, 502, 503, 504) and attempt == 0:
+            time.sleep(1.5)
+            continue
+        break
     if c_sw != 200 or not isinstance(sw, dict):
         raise RuntimeError(f"OFFER_NOT_FOUND: GET /api/swaps/{short_id(oid)} returned HTTP {c_sw}")
     state = str(sw.get("state") or "").lower()
@@ -3175,8 +3183,13 @@ def maybe_prompt_next_buy_wave(
         notify=notify,
     )
     buf = _io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = cmd_sc_swap_take(ns)
+    try:
+        with contextlib.redirect_stdout(buf):
+            rc = cmd_sc_swap_take(ns)
+    except Exception as exc:
+        q["last_prompt_at"] = now_s
+        save_buy_queue(q, state_dir)
+        return {"active": True, "staged": False, "code": "TRANSIENT_ERROR", "error": redact_secrets(str(exc)[:220])}
     parsed: Dict[str, Any] = {}
     try:
         parsed = json.loads(buf.getvalue()) if buf.getvalue().strip() else {}
