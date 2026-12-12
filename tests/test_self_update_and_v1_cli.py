@@ -882,6 +882,10 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     res_poll = mod._execute_psw_action("psw:takes_poll", message_id=901)
                 self.assertTrue(res_poll["ok"])
                 self.assertIn("Check #3", res_poll["text"])
+
+                import inspect
+                sig_p = inspect.signature(mod._wire_poaswap_telegram)
+                self.assertGreaterEqual(len(sig_p.parameters), 2)
             finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)

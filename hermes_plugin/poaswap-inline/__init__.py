@@ -302,7 +302,7 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
     return {"ok": False, "mode": "toast_only", "toast": f"Unknown action: {action}"}
 
 
-def _wire_poaswap_telegram(app: Any) -> None:
+def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
     from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler
 
     async def _on_callback(update: Any, context: Any) -> None:
