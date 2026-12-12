@@ -2310,15 +2310,27 @@ def _inspect_live_offer_for_take(offer_id: str) -> Dict[str, Any]:
     oid = str(offer_id or "").strip().lower()
     if not re.match(r"^[0-9a-f]{64}$", oid):
         raise ValueError(f"Invalid 64-hex offer id: {offer_id!r}")
-    c_sw, sw = 0, None
-    for attempt in range(2):
-        c_sw, sw, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swaps/{oid}", timeout=15.0)
-        if c_sw == 200 and isinstance(sw, dict):
+    sw: Optional[Dict[str, Any]] = None
+    c_sw = 0
+    # Prefer fast single-fetch /api/swaps list (~0.6s) over single-offer /api/swaps/{oid} which can stall upstream
+    c_list, lst, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swaps", timeout=10.0)
+    raw_list = lst if isinstance(lst, list) else ((lst.get("offers") or lst.get("swaps") or []) if isinstance(lst, dict) else [])
+    if c_list == 200 and isinstance(raw_list, list):
+        for item in raw_list:
+            if isinstance(item, dict) and str(item.get("offer_id") or item.get("id") or "").strip().lower() == oid:
+                sw = item
+                c_sw = 200
+                break
+    if sw is None:
+        for attempt in range(2):
+            c_sw, sw_cand, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swaps/{oid}", timeout=12.0)
+            if c_sw == 200 and isinstance(sw_cand, dict):
+                sw = sw_cand
+                break
+            if c_sw in (0, 429, 502, 503, 504) and attempt == 0:
+                time.sleep(1.5)
+                continue
             break
-        if c_sw in (0, 429, 502, 503, 504) and attempt == 0:
-            time.sleep(1.5)
-            continue
-        break
     if c_sw != 200 or not isinstance(sw, dict):
         raise RuntimeError(f"OFFER_NOT_FOUND: GET /api/swaps/{short_id(oid)} returned HTTP {c_sw}")
     state = str(sw.get("state") or "").lower()
@@ -2336,14 +2348,16 @@ def _inspect_live_offer_for_take(offer_id: str) -> Dict[str, Any]:
     if w_chain not in ("solana", "ethereum", "base") or not w_amt or not w_to:
         raise RuntimeError(f"OFFER_UNSUPPORTED_WANT: Unsupported want leg {w_asset} on {w_chain}.")
 
-    # Check live swap-intents to ensure nobody else holds a receipt or already broadcast!
-    c_in, intents, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swap-intents/{oid}", timeout=15.0)
-    if c_in == 200 and isinstance(intents, list):
-        for row in intents:
-            if not isinstance(row, dict) or row.get("voided") or row.get("voided_at"):
-                continue
-            if row.get("broadcast") is True or row.get("receipt_ready") is True:
-                raise RuntimeError(f"OFFER_SPOKEN_FOR: Offer {short_id(oid)} is already held by another taker.")
+    # Check live swap-intents (fast 8s timeout; skip when /api/swaps already confirms 0 pending takes)
+    takes_meta = sw.get("takes") if isinstance(sw.get("takes"), dict) else {}
+    if not takes_meta or int(takes_meta.get("pending") or 0) > 0:
+        c_in, intents, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swap-intents/{oid}", timeout=8.0)
+        if c_in == 200 and isinstance(intents, list):
+            for row in intents:
+                if not isinstance(row, dict) or row.get("voided") or row.get("voided_at"):
+                    continue
+                if row.get("broadcast") is True or row.get("receipt_ready") is True:
+                    raise RuntimeError(f"OFFER_SPOKEN_FOR: Offer {short_id(oid)} is already held by another taker.")
 
     fee = sw.get("fee") if isinstance(sw.get("fee"), dict) else {}
     poa_locked = str(sw.get("poa_locked") or sw.get("amount") or "0")
