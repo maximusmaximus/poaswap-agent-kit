@@ -1,0 +1,15 @@
+[Unit]
+Description=POASWAP-AGENT Optional Boot Startup Notification & Kitchen Sink Keyboard Pin
+After=network-online.target hermes-gateway.service
+Wants=network-online.target hermes-gateway.service
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStartPre=/bin/sleep 8
+ExecStart={{PY_BIN}} {{REPO_DIR}}/bin/poaswap_notify.py buttons kitchen-sink --text "🟢 Started: POASWAP-AGENT is online.\n• Kitchen Sink menu is pinned below."
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""
+poaswap_watch.py — 1-Minute Non-Blocking Background POASwap Order & Transaction Watcher.
+
+Advances every entry in `~/.poaswap/watch_queue.json` while keeping minepoa.com request volume tiny
+and sending Telegram notifications STRICTLY for POASwap orders, swaps, and POA transactions:
+1. `items`: Advances active native POA / swap txs, retires `PEER_FINAL` / `CHECKPOINT_COVERED` /
+   `REJECTED_DEFINITIVE` cleanly (plus stale >24h entries), and throttles per-tx polls (120s, max
+   15/tick) so finalized txs never accumulate or hammer `minepoa.com`.
+2. `jobs`: Polls persisted `202` minepoa queued jobs strictly same-origin (`allow_redirects=False`).
+3. `swaps`: Fetches live `https://minepoa.com/api/swaps` ONCE per tick for authoritative maker
+   offer states (batched single `expired-offers` button card when offers lapse; immediate fill
+   alerts) and checks taker `receipt_ready` with `receipt-ready` buttons.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from poa_confirm import get_state_dir
+from poa_crypto import format_micros_to_poa, parse_poa_to_micros
+from poa_http import format_poa_human, http_request_json, short_id
+from poa_tx_guard import (
+    MINEPOA_BASE,
+    STATE_CHECKPOINT_COVERED,
+    STATE_PEER_FINAL,
+    STATE_REJECTED_DEFINITIVE,
+    classify_tx_state,
+    fetch_receipt_guarded,
+    http_get_json_with_headers,
+    inspect_checkpoint_health,
+    load_watch_queue,
+    save_watch_queue,
+    validate_minepoa_job_url,
+)
+from poaswap_cli import rest_get
+from poaswap_keys import load_hosted_account
+from poaswap_notify import notify_process_completed, notify_process_failed, send_preset, send_telegram
+
+TERMINAL_SWAP_STAGES = frozenset({"filled", "released", "expired", "cancelled", "refunded", "failed", "delisted"})
+TX_POLL_INTERVAL_S = 120
+TX_STALE_RETIRE_S = 86400
+MAX_TX_CHECKS_PER_TICK = 15
+
+
+def _update_native_journal(txid: str, new_state: str, meta: Dict[str, Any]) -> None:
+    p = get_state_dir() / "journal" / "native" / f"{txid}.json"
+    if not p.exists():
+        return
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+        rec["state"] = new_state
+        rec["do_not_resend"] = meta.get("do_not_resend", True)
+        rec["last_checked_at"] = int(time.time())
+        rec["last_check"] = meta
+        p.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def process_txs(q: Dict[str, Any]) -> Dict[str, Any]:
+    items = q.get("items") or {}
+    if not items:
+        return {"checked": 0, "retired": 0}
+    now_s = int(time.time())
+    retired = 0
+
+    # 1. Immediately retire already-finalized or >24h stale entries without burning HTTP calls
+    for txid in list(items.keys()):
+        it = items[txid]
+        st = str(it.get("state") or "")
+        created_at = int(it.get("created_at") or now_s)
+        if st == STATE_CHECKPOINT_COVERED:
+            del items[txid]
+            retired += 1
+        elif st == STATE_PEER_FINAL and (it.get("notified_peer_final") or it.get("quiet_watch")):
+            del items[txid]
+            retired += 1
+        elif now_s - created_at >= TX_STALE_RETIRE_S:
+            del items[txid]
+            retired += 1
+
+    due_ids = [
+        txid
+        for txid, it in sorted(items.items(), key=lambda kv: int((kv[1] or {}).get("updated_at") or 0))
+        if now_s >= int((it or {}).get("next_poll_ts") or 0)
+    ][:MAX_TX_CHECKS_PER_TICK]
+    if not due_ids:
+        return {"checked": 0, "retired": retired, "remaining": len(items)}
+
+    cp = inspect_checkpoint_health()
+    cp_h = cp.get("checkpoint_height")
+    k_q = int(cp.get("quorum_k") or 5)
+    unique_addrs = sorted({str(items[tid].get("from_addr") or "") for tid in due_ids if items[tid].get("from_addr")})
+    addr_cache: Dict[str, Dict[str, Any]] = {}
+
+    def _fetch_addr(a: str) -> None:
+        c, d, _ = http_get_json_with_headers(f"{MINEPOA_BASE}/api/explorer/address/{a}", timeout=8)
+        addr_cache[a] = d if (c == 200 and isinstance(d, dict)) else {}
+
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(unique_addrs)))) as ex:
+        list(ex.map(_fetch_addr, unique_addrs))
+
+    peer_final_alerts: List[Dict[str, Any]] = []
+    for txid in due_ids:
+        it = items[txid]
+        ad = addr_cache.get(it.get("from_addr", ""), {})
+        addr_tx = next((t for t in (ad.get("txs") or []) if isinstance(t, dict) and t.get("id") == txid), None)
+        rcpt_res = fetch_receipt_guarded(txid)
+        verdict = classify_tx_state(
+            receipt=rcpt_res.get("receipt") if rcpt_res.get("ok") else None,
+            addr_tx=addr_tx,
+            current_checkpoint_height=cp_h,
+            k_quorum=k_q,
+            prior_state=it.get("state"),
+            tx_nonce=it.get("nonce") if isinstance(it.get("nonce"), int) else None,
+            receipt_not_found=bool(rcpt_res.get("not_found")),
+        )
+        new_st = verdict["state"]
+        it["state"] = new_st
+        it["do_not_resend"] = verdict.get("do_not_resend", True)
+        it["updated_at"] = now_s
+        it["next_poll_ts"] = now_s + TX_POLL_INTERVAL_S
+        _update_native_journal(txid, new_st, verdict)
+
+        is_quiet = bool(it.get("quiet_watch")) or str(it.get("tx_type") or "") == "chains-update"
+        if new_st == STATE_REJECTED_DEFINITIVE:
+            if not is_quiet:
+                notify_process_failed(
+                    f"POA Tx {short_id(txid)}",
+                    error_code=str(verdict.get("reject_code") or "REJECTED"),
+                    reason=str(verdict.get("reject_hint") or "Rejected by ledger"),
+                    safety_status="🛡️ 0 POA spent — safe to rebuild with fresh nonce.",
+                )
+            del items[txid]
+            retired += 1
+        elif new_st in (STATE_PEER_FINAL, STATE_CHECKPOINT_COVERED):
+            if not it.get("notified_peer_final") and not is_quiet:
+                it["notified_peer_final"] = True
+                peer_final_alerts.append(it)
+            del items[txid]
+            retired += 1
+
+    if len(peer_final_alerts) == 1:
+        it = peer_final_alerts[0]
+        notify_process_completed(
+            f"POA {it.get('tx_type', 'transfer')} final ({it.get('wallet_alias')})",
+            summary=f"{format_poa_human(it.get('amount_poa'))} POA -> {short_id(it.get('to_addr'))}",
+            receipt=short_id(it.get("txid")),
+        )
+    elif len(peer_final_alerts) > 1:
+        send_telegram(f"✅ {len(peer_final_alerts)} POA transactions confirmed peer-final.")
+    return {"checked": len(due_ids), "retired": retired, "remaining": len(items)}
+
+
+def process_jobs(q: Dict[str, Any]) -> Dict[str, Any]:
+    jobs = q.get("jobs") or {}
+    if not jobs:
+        return {"checked": 0}
+    now_s = int(time.time())
+    done_cnt = 0
+    for jid in list(jobs.keys()):
+        job = jobs[jid]
+        if now_s < int(job.get("next_poll_ts") or 0):
+            continue
+        ok_u, resolved = validate_minepoa_job_url(str(job.get("poll_url") or ""))
+        if not ok_u:
+            del jobs[jid]
+            continue
+        c, resp, _ = http_request_json("GET", resolved, timeout=12.0, allow_redirects=False)
+        job["updated_at"] = now_s
+        if c == 202 and isinstance(resp, dict):
+            ra = max(5, int(resp.get("retry_after_seconds") or job.get("retry_after_s") or 10))
+            job["next_poll_ts"] = now_s + ra
+            continue
+        if c == 200 and isinstance(resp, dict) and resp.get("state") == "done":
+            notify_process_completed(f"Queued {job.get('op')} finished", summary=short_id(job.get("offer_id") or jid[:8]))
+            del jobs[jid]
+            done_cnt += 1
+        elif c == 408:
+            notify_process_failed(
+                f"Queued {job.get('op')} expired",
+                error_code="JOB_EXPIRED_408",
+                reason="Sat in queue past 30m — do not auto-resubmit; check state first.",
+                safety_status="🔒 Verify /api/hosted/me before taking any new action.",
+            )
+            del jobs[jid]
+            done_cnt += 1
+        elif c in (404, 410):
+            send_telegram(f"🟡 Queued {job.get('op')} job forgotten (HTTP {c}) — read /api/hosted/me to verify state before acting.")
+            del jobs[jid]
+            done_cnt += 1
+        else:
+            if now_s - int(job.get("created_at") or now_s) > 2100:
+                send_telegram(f"🟡 Queued {job.get('op')} status UNKNOWN after 35m — check /api/hosted/me; DO NOT resubmit.")
+                del jobs[jid]
+                done_cnt += 1
+            else:
+                job["next_poll_ts"] = now_s + 60
+    return {"checked": len(jobs) + done_cnt, "completed": done_cnt}
+
+
+def _fetch_live_swaps_map() -> Dict[str, Dict[str, Any]]:
+    """Fetch authoritative `minepoa.com/api/swaps` once per watcher cycle."""
+    code, body, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swaps", timeout=15.0)
+    raw = body if isinstance(body, list) else ((body.get("offers") or body.get("swaps") or []) if isinstance(body, dict) else [])
+    if code != 200 or not isinstance(raw, list):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for o in raw:
+        if isinstance(o, dict):
+            oid = str(o.get("offer_id") or o.get("id") or "").strip().lower()
+            if oid:
+                out[oid] = o
+    return out
+
+
+def process_swaps(q: Dict[str, Any]) -> Dict[str, Any]:
+    swaps = q.get("swaps") or {}
+    if not swaps:
+        return {"checked": 0, "retired": 0}
+    now_s = int(time.time())
+    due_keys = [k for k, sw in swaps.items() if now_s >= int((sw or {}).get("next_poll_ts") or 0)]
+    if not due_keys:
+        return {"checked": 0, "retired": 0, "remaining": len(swaps)}
+
+    live_map = _fetch_live_swaps_map()
+    retired = 0
+    newly_expired: List[Dict[str, Any]] = []
+
+    for key in due_keys:
+        sw = swaps[key]
+        oid = str(sw.get("offer_id") or "").strip().lower()
+        ref = str(sw.get("ref") or "")
+        role = str(sw.get("role") or "taker")
+        prev_stage = str(sw.get("last_stage") or "")
+
+        # 1. Taker receipt_ready check (immediate button alert when seller signs)
+        receipt_ready = False
+        if role == "taker" and ref and sw.get("account_alias"):
+            try:
+                _, doc = load_hosted_account(sw["account_alias"])
+                qs = urllib.parse.urlencode({"offer": oid, "ref": ref})
+                cr, rr, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/hosted/swap-receipt?{qs}", headers={"Authorization": f"Bearer {doc['api_key']}"}, timeout=10.0)
+                if cr == 200 and isinstance(rr, dict) and rr.get("receipt_ready") is True:
+                    receipt_ready = True
+            except Exception:
+                pass
+
+        # 2. Authoritative live state: use single-fetch minepoa.com/api/swaps for makers; fallback to /check for takers
+        live_offer = live_map.get(oid)
+        if role == "maker" and live_offer is not None:
+            stage = str(live_offer.get("state") or live_offer.get("status") or prev_stage or "Unknown")
+        elif role == "maker" and live_map and oid not in live_map:
+            # Offer disappeared from live /api/swaps (settled or cancelled); confirm via /check once before retiring
+            c, chk = rest_get("/check", {"offer": oid})
+            stage = str((chk or {}).get("stage") or "cancelled") if (c == 200 and isinstance(chk, dict)) else "cancelled"
+        else:
+            params: Dict[str, Any] = {"offer": oid}
+            if ref:
+                params["ref"] = ref
+            c, chk = rest_get("/check", params)
+            stage = str((chk or {}).get("stage") or prev_stage or "Unknown") if (c == 200 and isinstance(chk, dict)) else (prev_stage or "Unknown")
+
+        if receipt_ready and not sw.get("receipt_ready_notified"):
+            sw["receipt_ready_notified"] = True
+            send_preset(
+                "receipt-ready",
+                text=(
+                    f"⚡ Swap Receipt Ready ({short_id(oid, 6, 4)})\n"
+                    f"• Seller signed your release receipt for {format_poa_human(sw.get('poa_amount'))} POA ({sw.get('want_summary')}).\n"
+                    f"• Tap Complete Swap Take to run final broadcast & settle:"
+                ),
+            )
+        elif stage and stage.lower() != prev_stage.lower():
+            sw["last_stage"] = stage
+            sw["poll_interval_s"] = 60
+            low = stage.lower()
+            if any(term in low for term in TERMINAL_SWAP_STAGES):
+                if "fill" in low or "release" in low:
+                    notify_process_completed(f"Swap {stage}", summary=f"{short_id(oid, 6, 4)} · {format_poa_human(sw.get('poa_amount'))} POA")
+                elif role == "maker" and "expir" in low:
+                    newly_expired.append({
+                        "offer_id": oid,
+                        "wallet": sw.get("account_alias") or "?",
+                        "poa_amount": (live_offer or {}).get("poa_locked") or sw.get("poa_amount") or "0",
+                    })
+                elif "cancel" not in low and "refund" not in low:
+                    send_telegram(f"ℹ️ Swap {short_id(oid, 6, 4)} -> {stage}")
+                del swaps[key]
+                retired += 1
+                continue
+            elif role == "taker":
+                send_telegram(f"🔄 Swap {short_id(oid, 6, 4)} stage: {stage}")
+
+        iv = min(300, max(120, int(sw.get("poll_interval_s") or 120) + 60))
+        sw["poll_interval_s"] = iv
+        sw["next_poll_ts"] = now_s + iv
+        sw["updated_at"] = now_s
+
+    if newly_expired:
+        tot_m = 0
+        for it in newly_expired:
+            try:
+                tot_m += parse_poa_to_micros(str(it["poa_amount"]), allow_zero=True)
+            except Exception:
+                pass
+        wallets = sorted({str(it["wallet"]) for it in newly_expired if it.get("wallet")})
+        w_str = ", ".join(wallets) if len(wallets) <= 6 else f"{wallets[0]}–{wallets[-1]} ({len(wallets)} wallets)"
+        send_preset(
+            "expired-offers",
+            text=(
+                f"🧹 {len(newly_expired)} POASwap Offer(s) Expired\n"
+                f"• Locked in escrow: {format_poa_human(format_micros_to_poa(tot_m))} POA ({w_str})\n"
+                f"• Tap Cancel Expired Offers to unlock all in one batch (0% fee):"
+            ),
+        )
+
+    return {"checked": len(due_keys), "retired": retired, "expired_notified": len(newly_expired), "remaining": len(swaps)}
+
+
+def main() -> int:
+    q = load_watch_queue()
+    rep = {
+        "ts": int(time.time()),
+        "txs": process_txs(q),
+        "jobs": process_jobs(q),
+        "swaps": process_swaps(q),
+    }
+    save_watch_queue(q)
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

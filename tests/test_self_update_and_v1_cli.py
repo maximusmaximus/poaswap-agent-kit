@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Unit tests for poaswap_self_update.py, v1.1.25 CLI extras, and proof normalization."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "bin"))
+
+import poaswap_cli
+import poaswap_exec
+import poaswap_self_update
+
+
+class TestPoaswapSelfUpdate(unittest.TestCase):
+    def test_drift_detection_distinguishes_commit_bump_vs_contract_change(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            snap1 = {
+                "fetched_at": 1_800_000_000,
+                "origin": "https://poaswap.io",
+                "api_version": "1.1.25",
+                "commit": "aaa111",
+                "route_count": 2,
+                "routes": [
+                    {"method": "GET", "path": "/book", "summary": "Order book"},
+                    {"method": "GET", "path": "/candles", "summary": "Candles"},
+                ],
+                "route_keys": ["GET /book", "GET /candles"],
+                "mcp_tool_count": 2,
+                "mcp_tools": ["book", "stats"],
+                "openapi_surface_sha256": "surf1",
+                "llms_sha256": "llms1",
+                "llms_bytes": 100,
+                "minepoa": {"engine_sha256": "e" * 64, "params_sha256": "p" * 64, "open_epoch": 183},
+            }
+            d_first = poaswap_self_update.detect_upstream_drift(snap1, state_dir=sd)
+            self.assertTrue(d_first["first_sync"])
+            self.assertTrue(d_first["needs_docs_sync"])
+            self.assertFalse(d_first["needs_contract_alert"])
+
+            poaswap_self_update._save_snapshot_state(snap1, state_dir=sd)
+            # Identical snapshot -> no sync needed
+            d_same = poaswap_self_update.detect_upstream_drift(snap1, state_dir=sd)
+            self.assertFalse(d_same["needs_docs_sync"])
+            self.assertFalse(d_same["needs_contract_alert"])
+
+            # Commit-only bump -> refresh docs quietly, do NOT spam Telegram contract alert
+            snap_commit = dict(snap1, commit="bbb222")
+            d_com = poaswap_self_update.detect_upstream_drift(snap_commit, state_dir=sd)
+            self.assertTrue(d_com["commit_changed"])
+            self.assertTrue(d_com["needs_docs_sync"])
+            self.assertFalse(d_com["needs_contract_alert"])
+
+            # Added route & MCP tool + version bump -> trigger contract alert
+            snap_new = dict(
+                snap1,
+                api_version="1.1.26",
+                commit="ccc333",
+                route_count=3,
+                route_keys=["GET /book", "GET /candles", "GET /depth"],
+                mcp_tool_count=3,
+                mcp_tools=["book", "depth", "stats"],
+                openapi_surface_sha256="surf2",
+            )
+            d_new = poaswap_self_update.detect_upstream_drift(snap_new, state_dir=sd)
+            self.assertTrue(d_new["api_version_changed"])
+            self.assertTrue(d_new["needs_contract_alert"])
+            self.assertEqual(d_new["added_routes"], ["GET /depth"])
+            self.assertEqual(d_new["added_mcp_tools"], ["depth"])
+
+    def test_render_and_write_upstream_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            sd = Path(td) / "state"
+            snap = {
+                "fetched_at": 1_800_000_000,
+                "origin": "https://poaswap.io",
+                "api_version": "1.1.25",
+                "commit": "5610a6d9260a",
+                "swaps_state": "live",
+                "swaps_live": True,
+                "open_offer_count": 79,
+                "route_count": 1,
+                "routes": [{"method": "GET", "path": "/candles", "summary": "OHLCV"}],
+                "mcp_tool_count": 2,
+                "mcp_tools": ["book", "self_custody_take"],
+                "mcp_url": "https://poaswap.io/mcp",
+                "llms_sha256": "abc123def456",
+                "llms_bytes": 31834,
+                "sdk": {"install": {"pip": "pip install poascan", "npm": "npm i @poascan/sdk"}},
+            }
+            live_p = poaswap_self_update.write_upstream_artifacts(
+                snap,
+                {"health.json": "{}\n", "llms.txt": "# POASwap\n"},
+                repo_root=root,
+                state_dir=sd,
+                update_baseline=True,
+            )
+            self.assertTrue(live_p.is_file())
+            self.assertTrue((root / "skills" / "poaswap-trade" / "references" / "UPSTREAM_POASWAP_PROTOCOL.md").is_file())
+            txt = live_p.read_text(encoding="utf-8")
+            self.assertIn("1.1.25", txt)
+            self.assertIn("`self_custody_take`", txt)
+            self.assertIn("`GET /candles`", txt)
+            self.assertIn("pip install poascan", txt)
+
+    def test_edit_safety_blocks_secrets_censored_models_and_sensitive_paths(self) -> None:
+        self.assertTrue(poaswap_self_update.is_allowed_edit_path("skills/poaswap-trade/SKILL.md"))
+        self.assertTrue(poaswap_self_update.is_allowed_edit_path("bin/poaswap_cli.py"))
+        for bad in (".env", "../.env", "bin/poa_confirm.py", "bin/poaswap_exec.py", "bin/poaswap_keys.py", "tests/secret_scan.py"):
+            self.assertFalse(poaswap_self_update.is_allowed_edit_path(bad))
+
+        ok1, _ = poaswap_self_update.validate_edit_safety("skills/poaswap-trade/SKILL.md", "a", "switch to gpt-4o")
+        self.assertFalse(ok1)
+        fake_tok = "poalnk" + "_" + "1234567890abcdef"
+        ok2, _ = poaswap_self_update.validate_edit_safety("skills/poaswap-trade/SKILL.md", "a", f"token {fake_tok}")
+        self.assertFalse(ok2)
+        ok3, _ = poaswap_self_update.validate_edit_safety("bin/poaswap_cli.py", "redact_secrets(x)", "str(x)")
+        self.assertFalse(ok3)
+        self.assertEqual(poaswap_self_update.DEFAULT_SELF_UPDATE_MODEL, "deepseek-v4-1-flash-1017-uncensored")
+        self.assertEqual(poaswap_self_update.DEFAULT_FALLBACK_MODEL, "glm-5-3-flash-uncensored")
+
+
+class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
+    def test_normalize_chains_proofs_accepts_flat_and_nested_sign_poa_owns_dict(self) -> None:
+        self.assertIsNone(poaswap_exec._normalize_chains_proofs(None))
+        self.assertEqual(poaswap_exec._normalize_chains_proofs({"solana": "sig123"}), {"solana": "sig123"})
+        self.assertEqual(
+            poaswap_exec._normalize_chains_proofs({"solana": {"message": "poa-owns:poa1abc", "signature": "sig456"}}),
+            {"solana": "sig456"},
+        )
+        with self.assertRaises(ValueError):
+            poaswap_exec._normalize_chains_proofs({"solana": {"message": "missing sig"}})
+
+    def test_api_get_rejects_external_urls_and_traversal(self) -> None:
+        for bad_path in ("https://evil.example/x", "//evil.example/x", "/../etc/passwd", "candles"):
+            args = argparse.Namespace(cmd="api-get", path=bad_path, params_json=None)
+            with self.assertRaises(ValueError):
+                poaswap_cli.cmd_v1_extras(args)
+
+        buf = io.StringIO()
+        with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"ok": True})) as m_get, \
+             contextlib.redirect_stdout(buf):
+            rc = poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="api-get", path="/api/v1/candles", params_json='{"limit":2}'))
+        self.assertEqual(rc, 0)
+        m_get.assert_called_once_with("/candles", {"limit": 2}, timeout=18.0)
+
+    def test_live_my_swaps_and_batch_cancel_confirm_pending(self) -> None:
+        import poa_crypto
+        import poa_tx_guard
+        import poaswap_keys
+        import poaswap_watch
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                w1 = poa_crypto.generate_poa_wallet()
+                w2 = poa_crypto.generate_poa_wallet()
+                poaswap_keys.save_wallet("k02", w1, set_default=True)
+                poaswap_keys.save_wallet("k03", w2)
+                oid1 = "a" * 64
+                oid2 = "b" * 64
+                live_swaps = [
+                    {"offer_id": oid1, "state": "expired", "maker": w1["address"], "poa_locked": "1500.000000", "want": {"chain": "solana", "asset": "SOL", "amount": "0.0000045"}},
+                    {"offer_id": oid2, "state": "expired", "maker": w2["address"], "poa_locked": "1500.000000", "want": {"chain": "solana", "asset": "SOL", "amount": "0.0000045"}},
+                ]
+                poa_tx_guard.enqueue_swap_watch(offer_id=oid1, role="maker", account_alias="k02", pair="SOL-solana", poa_amount="1500", want_summary="0.0000045 SOL")
+                poa_tx_guard.enqueue_swap_watch(offer_id=oid2, role="maker", account_alias="k03", pair="SOL-solana", poa_amount="1500", want_summary="0.0000045 SOL")
+
+                # 1. Live my-swaps --card sums exact integer micros across all wallets
+                buf_ms = io.StringIO()
+                with mock.patch.object(poaswap_cli, "http_request_json", return_value=(200, live_swaps, {})), \
+                     mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"intents": []})), \
+                     contextlib.redirect_stdout(buf_ms):
+                    rc_ms = poaswap_cli.cmd_my_swaps(argparse.Namespace(card=True))
+                self.assertEqual(rc_ms, 0)
+                self.assertIn("Expired in Escrow: 2", buf_ms.getvalue())
+                self.assertIn("3,000 POA", buf_ms.getvalue())
+
+                # 2. sc-cancels-batch --auto-expired --dry-run --offline-verify --notify stages pending_cancels_batch.json + sends button card
+                sent_presets = []
+                buf_dry = io.StringIO()
+                with mock.patch.object(poaswap_cli, "http_request_json", return_value=(200, live_swaps, {})), \
+                     mock.patch.object(poaswap_exec, "fetch_shared_chain_tip", return_value=(0, ["1" * 64])), \
+                     mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(5, 1797019000, ["1" * 64])), \
+                     mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda p, **kw: sent_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
+                     contextlib.redirect_stdout(buf_dry):
+                    rc_dry = poaswap_exec.cmd_sc_cancels_batch(
+                        argparse.Namespace(
+                            auto_expired=True,
+                            wallets=None,
+                            plan_file=None,
+                            state_file=str(Path(td) / "cancels_state.json"),
+                            workers=2,
+                            delay=0.0,
+                            allow_partial=False,
+                            offline_verify=True,
+                            dry_run=True,
+                            confirm=None,
+                            confirm_pending=False,
+                            notify=True,
+                        )
+                    )
+                self.assertEqual(rc_dry, 0)
+                self.assertTrue((Path(td) / "pending_cancels_batch.json").is_file())
+                self.assertEqual(len(sent_presets), 1)
+                self.assertEqual(sent_presets[0][0], "confirm-batch")
+                self.assertIn("3,000 POA", sent_presets[0][1])
+
+                # 3. confirm-pending --notify executes WITHOUT raw token in argv and retires watched swaps
+                def _fake_submit(sign_fn, **kw):
+                    body, txid = sign_fn(kw["initial_nonce"], kw["initial_ts"], kw["parents"])
+                    return {"ok": True, "state": poa_tx_guard.STATE_INCLUDED_OPEN_WINDOW, "txid": txid}, body, txid, kw["initial_nonce"]
+
+                buf_go = io.StringIO()
+                with mock.patch.object(poaswap_exec, "fetch_shared_chain_tip", return_value=(0, ["1" * 64])), \
+                     mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(5, 1797019000, ["1" * 64])), \
+                     mock.patch.object(poaswap_exec, "sign_and_submit_with_nonce_heal", side_effect=_fake_submit), \
+                     mock.patch.object(poaswap_exec, "notify_process_completed", return_value={"ok": True}), \
+                     contextlib.redirect_stdout(buf_go):
+                    rc_go = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op=None, delay=0.0, notify=True))
+                self.assertEqual(rc_go, 0)
+                out_go = json.loads(buf_go.getvalue())
+                self.assertEqual(out_go["submitted"], 2)
+                self.assertFalse((Path(td) / "pending_cancels_batch.json").exists())
+                self.assertEqual(len(poa_tx_guard.load_watch_queue()["swaps"]), 0)
+
+                # 4. Watcher retires PEER_FINAL + >24h stale txs silently and batches expired maker offers into ONE preset card
+                q_test = {
+                    "items": {
+                        "c" * 64: {"txid": "c" * 64, "state": poa_tx_guard.STATE_PEER_FINAL, "notified_peer_final": True, "created_at": 1797019000},
+                        "d" * 64: {"txid": "d" * 64, "state": poa_tx_guard.STATE_BROADCAST_UNKNOWN, "created_at": 1000},
+                    },
+                    "jobs": {},
+                    "swaps": {
+                        f"maker:{oid1}": {"offer_id": oid1, "role": "maker", "account_alias": "k02", "poa_amount": "1500", "last_stage": "Open", "next_poll_ts": 0},
+                        f"maker:{oid2}": {"offer_id": oid2, "role": "maker", "account_alias": "k03", "poa_amount": "1500", "last_stage": "Open", "next_poll_ts": 0},
+                    },
+                }
+                tx_rep = poaswap_watch.process_txs(q_test)
+                self.assertEqual(tx_rep["retired"], 2)
+                self.assertEqual(len(q_test["items"]), 0)
+
+                exp_cards = []
+                with mock.patch.object(poaswap_watch, "_fetch_live_swaps_map", return_value={oid1: live_swaps[0], oid2: live_swaps[1]}), \
+                     mock.patch.object(poaswap_watch, "send_preset", side_effect=lambda p, **kw: exp_cards.append((p, kw.get("text", ""))) or {"ok": True}):
+                    sw_rep = poaswap_watch.process_swaps(q_test)
+                self.assertEqual(sw_rep["retired"], 2)
+                self.assertEqual(sw_rep["expired_notified"], 2)
+                self.assertEqual(len(exp_cards), 1)
+                self.assertEqual(exp_cards[0][0], "expired-offers")
+                self.assertIn("3,000 POA", exp_cards[0][1])
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_pending_batch_lists_staged_pointer(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                (Path(td) / "pending_chains_batch.json").write_text(
+                    json.dumps({"op": "sc_chains_batch", "plan_file": "/p.csv", "ready": 25, "confirm_token": "psw1_abc", "expires_at": 9_999_999_999})
+                )
+                expired_p = Path(td) / "pending_offers_batch.json"
+                expired_p.write_text(
+                    json.dumps({"op": "sc_offers_batch", "plan_file": "/old.csv", "ready": 24, "confirm_token": "psw1_old", "expires_at": 1_000})
+                )
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="pending-batch"))
+                self.assertEqual(rc, 0)
+                out = json.loads(buf.getvalue())
+                self.assertEqual(out["count"], 1)
+                self.assertEqual(out["pruned_expired"], 1)
+                self.assertFalse(expired_p.exists())
+                self.assertEqual(out["pending"][0]["ready"], 25)
+                self.assertFalse(out["pending"][0]["expired"])
+                # Never dump raw confirm token in pending-batch listing
+                self.assertNotIn("psw1_abc", buf.getvalue())
+                self.assertNotIn("psw1_old", buf.getvalue())
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_fx_quote2_trades_and_sync_repo_updates_soul_and_skill(self) -> None:
+        buf_fx = io.StringIO()
+        with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"rate": "142.50", "stale": False, "source": "coingecko", "age_s": 12})), \
+             contextlib.redirect_stdout(buf_fx):
+            self.assertEqual(poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="fx", card=True)), 0)
+        self.assertIn("$142.50", buf_fx.getvalue())
+
+        buf_q2 = io.StringIO()
+        with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"avg_price_per_1m": "0.0030", "price_impact_pct": "0.0", "route": {"levels": [{"offer_id": "a" * 64, "poa": "1500", "want_amount": "0.0000045 SOL"}]}})), \
+             contextlib.redirect_stdout(buf_q2):
+            self.assertEqual(
+                poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="quote2", pair="SOL-solana", side=None, poa="1500", sol=None, usd=None, pick=None, taker=None, card=True)),
+                0,
+            )
+        self.assertIn("0.0030 / 1M POA", buf_q2.getvalue())
+
+        buf_tr = io.StringIO()
+        with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"trades": [{"poa": "500000", "px": "0.0031", "self_fill": False}]})), \
+             contextlib.redirect_stdout(buf_tr):
+            self.assertEqual(poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="trades", pair="SOL-solana", limit=5, card=True)), 0)
+        self.assertIn("500,000 POA", buf_tr.getvalue())
+
+        # Verify sync_repo_artifacts deterministically updates manifest, protocol ref, SKILL.md & SOUL.md
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "skills" / "poaswap-trade" / "references").mkdir(parents=True)
+            (root / "SOUL.md").write_text(
+                "# SOUL\n<!-- UPSTREAM-SYNC:START -->\nold\n<!-- UPSTREAM-SYNC:END -->\n",
+                encoding="utf-8",
+            )
+            (root / "skills" / "poaswap-trade" / "SKILL.md").write_text(
+                "# Trade\n<!-- UPSTREAM-SYNC:START -->\nold\n<!-- UPSTREAM-SYNC:END -->\n",
+                encoding="utf-8",
+            )
+            snap = {
+                "fetched_at": 1_800_000_000,
+                "origin": "https://poaswap.io",
+                "api_version": "1.1.26",
+                "commit": "cafebabe1234",
+                "route_count": 3,
+                "routes": [
+                    {"method": "GET", "path": "/fx", "summary": "SOL/USD rate"},
+                    {"method": "GET", "path": "/quote2", "summary": "Best-execution buy quote"},
+                    {"method": "GET", "path": "/trades/recent", "summary": "Recent real trades"},
+                ],
+                "route_keys": ["GET /fx", "GET /quote2", "GET /trades/recent"],
+                "mcp_tool_count": 2,
+                "mcp_tools": ["book", "self_custody_take"],
+                "openapi_surface_sha256": "surf26",
+                "llms_sha256": "llms26",
+                "llms_bytes": 32000,
+                "minepoa": {"engine_sha256": "e" * 64, "params_sha256": "p" * 64, "open_epoch": 191},
+            }
+            drift = poaswap_self_update.compute_drift({}, snap)
+            res = poaswap_self_update.sync_repo_artifacts(snap, drift, repo_root=root)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["updated"])
+            self.assertIn("upstream/manifest.json", res["updated_files"])
+            self.assertIn("SOUL.md", res["updated_files"])
+            self.assertIn("skills/poaswap-trade/SKILL.md", res["updated_files"])
+            self.assertIn("1.1.26", (root / "SOUL.md").read_text(encoding="utf-8"))
+            self.assertIn("81" if False else "1.1.26", (root / "skills" / "poaswap-trade" / "SKILL.md").read_text(encoding="utf-8"))
+
+            # Commit-only redeploy (same contract) must NOT churn tracked files when force=False
+            prev_m = poaswap_self_update.load_repo_manifest(root)
+            snap2 = dict(snap, commit="deadbeef9999")
+            drift2 = poaswap_self_update.compute_drift(prev_m, snap2)
+            res2 = poaswap_self_update.sync_repo_artifacts(snap2, drift2, repo_root=root, force=False)
+            self.assertFalse(res2["updated"])
+
+            # Adding a new route triggers update to SKILL.md with the added route named!
+            snap3 = dict(
+                snap2,
+                route_count=4,
+                routes=snap["routes"] + [{"method": "GET", "path": "/new-route", "summary": "Brand new"}],
+                route_keys=snap["route_keys"] + ["GET /new-route"],
+                openapi_surface_sha256="surf26b",
+            )
+            drift3 = poaswap_self_update.compute_drift(prev_m, snap3)
+            res3 = poaswap_self_update.sync_repo_artifacts(snap3, drift3, repo_root=root, force=False)
+            self.assertTrue(res3["updated"])
+            self.assertIn("GET /new-route", (root / "skills" / "poaswap-trade" / "SKILL.md").read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

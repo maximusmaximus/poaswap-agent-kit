@@ -1,0 +1,11 @@
+[Unit]
+Description=POASWAP-AGENT Self-Verifying Git Auto-Updater (Rollback-Safe)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart=/usr/bin/bash {{REPO_DIR}}/bin/poaswap_autoupdate.sh --no-notify
+StandardOutput=journal
+StandardError=journal

@@ -1,0 +1,173 @@
+# Hermes v0.21.5 Profile Configuration — POASWAP-AGENT (`poaswap`)
+# Multi-Model Uncensored Venice.ai Architecture (Best Model Per Job/Task — Zero Censored Models).
+# Secrets (VENICE_API_KEY, VENICE_PLANNER_API_KEY, TELEGRAM_BOT_TOKEN) live ONLY in ~/.hermes/profiles/poaswap/.env (0600).
+
+_config_version: 46
+
+model:
+  base_url: https://api.venice.ai/api/v1
+  default: deepseek-v4-1-flash-1017-uncensored
+  provider: custom:venice-swap-main
+  context_length: 1000000
+
+providers:
+  venice-swap-main:
+    api_key_env: VENICE_API_KEY
+    base_url: https://api.venice.ai/api/v1
+    model: deepseek-v4-1-flash-1017-uncensored
+    name: Venice DeepSeek V4.1 Flash 1017 Uncensored (ZDR Main Tool-Calling & Vision)
+  venice-swap-planner:
+    api_key_env: VENICE_PLANNER_API_KEY
+    base_url: https://api.venice.ai/api/v1
+    model: abliteration-abliterated-model-large-v2
+    name: Venice Abliterated Large V2 (Flagship Complex Swap & Ladder Planner)
+  venice-swap-e2ee:
+    api_key_env: VENICE_PLANNER_API_KEY
+    base_url: https://api.venice.ai/api/v1
+    model: e2ee-deepseek-v4-1-flash-1017-abliterated
+    name: Venice DeepSeek V4.1 Flash Abliterated (Hardware TEE E2EE Confidential Audit)
+  venice-swap-fast:
+    api_key_env: VENICE_API_KEY
+    base_url: https://api.venice.ai/api/v1
+    model: glm-5-3-flash-uncensored
+    name: Venice GLM 5.3 Flash Uncensored (ZDR Fast Book Scanner & Compression)
+
+fallback_providers:
+  - provider: custom:venice-swap-e2ee
+    model: e2ee-deepseek-v4-1-flash-1017-abliterated
+    base_url: https://api.venice.ai/api/v1
+    key_env: VENICE_PLANNER_API_KEY
+  - provider: custom:venice-swap-fast
+    model: glm-5-3-flash-uncensored
+    base_url: https://api.venice.ai/api/v1
+    key_env: VENICE_API_KEY
+  - provider: custom:venice-swap-planner
+    model: abliteration-abliterated-model-large-v2
+    base_url: https://api.venice.ai/api/v1
+    key_env: VENICE_PLANNER_API_KEY
+
+auxiliary:
+  vision:
+    provider: custom:venice-swap-main
+    model: deepseek-v4-1-flash-1017-uncensored
+    base_url: https://api.venice.ai/api/v1
+    timeout: 60
+    download_timeout: 20
+  compression:
+    provider: custom:venice-swap-fast
+    model: glm-5-3-flash-uncensored
+    base_url: https://api.venice.ai/api/v1
+    timeout: 30
+  triage_specifier:
+    provider: custom:venice-swap-planner
+    model: abliteration-abliterated-model-large-v2
+    base_url: https://api.venice.ai/api/v1
+    timeout: 120
+  kanban_decomposer:
+    provider: custom:venice-swap-planner
+    model: abliteration-abliterated-model-large-v2
+    base_url: https://api.venice.ai/api/v1
+    timeout: 180
+  approval:
+    provider: custom:venice-swap-main
+    model: deepseek-v4-1-flash-1017-uncensored
+    base_url: https://api.venice.ai/api/v1
+    timeout: 15
+  background_review:
+    enabled: false
+  title_generation:
+    provider: custom:venice-swap-fast
+    model: glm-5-3-flash-uncensored
+    base_url: https://api.venice.ai/api/v1
+    timeout: 15
+
+compression:
+  enabled: true
+  progress_notices: false
+  threshold: 0.25
+  threshold_tokens: 24000
+  target_ratio: 0.20
+  protect_last_n: 4
+  proactive_prune_tokens: 18000
+  micro_compact: true
+  max_attempts: 1
+  context_timeout_seconds: 35
+  context_total_ceiling_seconds: 45
+
+toolsets:
+  - terminal
+  - file
+  - skills
+  - memory
+  - cronjob
+  - vision
+
+platform_toolsets:
+  cli:
+    - terminal
+    - file
+    - skills
+    - memory
+    - cronjob
+    - vision
+  telegram:
+    - terminal
+    - file
+    - skills
+    - memory
+    - cronjob
+    - vision
+
+agent:
+  max_turns: 10
+  gateway_timeout: 1800
+  restart_drain_timeout: 60
+  api_max_retries: 3
+  tool_use_enforcement: auto
+  task_completion_guidance: false
+  parallel_tool_call_guidance: true
+  environment_probe: false
+  reasoning_effort: minimal
+  text_verbosity: low
+  verbose: false
+
+terminal:
+  backend: local
+  cwd: __REPO_DIR__
+  timeout: 180
+  auto_source_bashrc: false
+  persistent_shell: true
+  lifetime_seconds: 300
+
+display:
+  compact: true
+  interim_assistant_messages: false
+  turn_completion_explainer: false
+  turn_summary: false
+  show_commentary: false
+  memory_notifications: "off"
+  credits_notices: false
+  background_process_notifications: "off"
+  tool_progress: "off"
+  show_reasoning: false
+  streaming: false
+  platforms:
+    telegram:
+      streaming: false
+
+# Zero-baseline-token MCP policy: do NOT mount remote mcp_servers here (43 schemas burn ~12k tokens/turn).
+# Full live MCP access remains on demand via `poaswap_cli.py mcp-tools` & `poaswap_cli.py mcp-call`.
+
+TELEGRAM_ALLOWED_USERS: __TELEGRAM_CHAT_ID__
+TELEGRAM_HOME_CHANNEL: "__TELEGRAM_CHAT_ID__"
+group_sessions_per_user: true
+
+session_reset:
+  at_hour: 4
+  idle_minutes: 120
+  mode: both
+
+logging:
+  level: INFO
+  max_size_mb: 5
+  backup_count: 3

@@ -1,0 +1,11 @@
+[Unit]
+Description=POASWAP-AGENT Periodic PoA Accounts Tracker Sync (Silent Background Refresh)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart={{PY_BIN}} {{REPO_DIR}}/bin/poa_tracker.py poll-update --refresh-if-stale-min 240 --min-delta-poa 100 --no-notify
+StandardOutput=journal
+StandardError=journal

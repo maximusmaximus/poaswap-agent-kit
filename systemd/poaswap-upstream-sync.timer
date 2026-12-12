@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly POASWAP-AGENT Live Upstream Protocol Sync Timer
+
+[Timer]
+OnBootSec=4min
+OnUnitActiveSec=1h
+RandomizedDelaySec=120
+Persistent=true
+
+[Install]
+WantedBy=timers.target

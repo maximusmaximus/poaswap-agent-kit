@@ -1,0 +1,11 @@
+[Unit]
+Description=Run POASWAP-AGENT Background Tx, 202 Job & Swap Watcher every 1 minute
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=60s
+Persistent=true
+Unit=poaswap-watch.service
+
+[Install]
+WantedBy=timers.target

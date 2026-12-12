@@ -1,0 +1,11 @@
+[Unit]
+Description=Run POASWAP-AGENT Watchdog every 5 minutes
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=5min
+Persistent=true
+Unit=poaswap-watchdog.service
+
+[Install]
+WantedBy=timers.target

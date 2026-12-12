@@ -1,0 +1,11 @@
+[Unit]
+Description=POASWAP-AGENT Non-Blocking 1-Minute Background Order, Tx & 202 Job Watcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=%h
+ExecStart={{PY_BIN}} {{REPO_DIR}}/bin/poaswap_watch.py
+StandardOutput=journal
+StandardError=journal
