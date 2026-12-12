@@ -1749,17 +1749,84 @@ def _sc_progress_card_path(state_dir: Optional[Path] = None) -> Path:
     return sc_takes_dir(state_dir) / "progress_card.json"
 
 
+def _buy_queue_path(state_dir: Optional[Path] = None) -> Path:
+    return sc_takes_dir(state_dir) / "buy_queue.json"
+
+
+def load_buy_queue(state_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    p = _buy_queue_path(state_dir)
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except Exception:
+        return None
+
+
+def save_buy_queue(doc: Dict[str, Any], state_dir: Optional[Path] = None) -> Path:
+    doc["updated_at"] = int(time.time())
+    p = _buy_queue_path(state_dir)
+    _atomic_write_state(p, doc)
+    return p
+
+
+def render_buy_queue_card(
+    q: Optional[Dict[str, Any]],
+    takes: Optional[List[Dict[str, Any]]] = None,
+) -> Tuple[str, List[List[Dict[str, str]]]]:
+    """Build a concise plain-English Multi-Wave Buy Queue status card + inline buttons."""
+    if not q or not q.get("active"):
+        done_n = int((q or {}).get("completed_fills") or 0)
+        tgt_n = int((q or {}).get("target_fills") or 0)
+        extra = f" (last run: {done_n}/{tgt_n} filled)" if tgt_n > 0 else ""
+        text = (
+            f"📋 Multi-Wave Buy Queue — Idle{extra}\n"
+            f"• Automatically stages 2-offer waves (preferring fast-signing sellers) as each wave fills or expires.\n"
+            f"• Every wave still requires your 1-tap ✅ Approve Swap (0 unapproved spends)."
+        )
+        rows = [
+            [{"text": "🔁 Start 8-Ask Wave Queue", "callback_data": "psw:queue_start:8"}, {"text": "⚡ Buy Cheapest 2 POA", "callback_data": "psw:stage_buy2"}],
+            [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+        ]
+        return text, rows
+
+    done_n = int(q.get("completed_fills") or 0)
+    tgt_n = int(q.get("target_fills") or 1)
+    rem_n = max(0, tgt_n - done_n)
+    pair = str(q.get("pair") or "SOL-solana")
+    max_px = q.get("max_price")
+    px_s = f"<= {max_px}/1M POA" if max_px is not None else "market floor (<= 1.25x fast-maker guardrail)"
+    mode_s = "fast-maker priority" if q.get("prefer_fast_makers", True) else "cheapest-only"
+    open_n = sum(
+        1 for t in (takes or [])
+        if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")
+    )
+    text = (
+        f"🔁 Multi-Wave Buy Queue — Active ({done_n}/{tgt_n} filled · {rem_n} left)\n"
+        f"• Pair: {pair} · Cap: {px_s}\n"
+        f"• Selection: {mode_s} · Wave size: {int(q.get('wave_size') or 2)} (open takes: {open_n}/2)\n"
+        f"• Next wave auto-stages for your ✅ Approve Swap as soon as a slot frees."
+    )
+    rows = [
+        [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
+    ]
+    return text, rows
+
+
 def render_sc_takes_progress_card(
     takes: List[Dict[str, Any]],
     *,
     check_count: int = 0,
     now_ts: Optional[int] = None,
+    buy_queue: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[List[Dict[str, str]]], bool]:
     """
     Build a concise, plain-English Live POA Buy Progress Card + inline action buttons.
     Returns `(text, inline_rows, has_active)`.
     """
     now_s = int(now_ts if now_ts is not None else time.time())
+    q_active = buy_queue if (isinstance(buy_queue, dict) and buy_queue.get("active")) else None
     active = [t for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")]
     ready = [t for t in active if t.get("stage") == "receipt_ready"]
     recent_done = [
@@ -1775,10 +1842,14 @@ def render_sc_takes_progress_card(
         for t in recent_done[:4]:
             ic = "✅" if t.get("stage") == "fill_submitted" else "🚫"
             lines.append(f"{ic} {short_id(t['offer_id'], 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — {t.get('stage')}")
+        if q_active:
+            lines.append(f"• Wave Queue: {int(q_active.get('completed_fills') or 0)}/{int(q_active.get('target_fills') or 1)} filled (auto-stages next wave)")
         lines.append(f"• Updated {ts_str}")
         rows = [
             [{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
         ]
+        if q_active:
+            rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
         return "\n".join(lines), rows, False
 
     unpaid = sum(1 for t in active if not t.get("broadcast"))
@@ -1802,6 +1873,8 @@ def render_sc_takes_progress_card(
         slot_s = f" · slot {t['nonce_slot']}" if t.get("nonce_slot") is not None else ""
         lines.append(f"• #{idx_t} {oid}: {poa_s} POA ({pay_s}{slot_s}) — {st_lbl}")
 
+    if q_active:
+        lines.append(f"• Wave Queue: {int(q_active.get('completed_fills') or 0)}/{int(q_active.get('target_fills') or 1)} filled (auto-stages next wave)")
     chk_s = f"Check #{check_count} · " if check_count > 0 else ""
     lines.append(f"• {chk_s}Last checked {ts_str} (auto-checks every ~1m)")
     if ready:
@@ -1813,6 +1886,8 @@ def render_sc_takes_progress_card(
         rows = [
             [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
         ]
+    if q_active:
+        rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
     return "\n".join(lines), rows, True
 
 
@@ -1837,6 +1912,7 @@ def upsert_sc_takes_progress_card(
             meta = {}
 
     takes = list_sc_takes(state_dir)
+    q_doc = load_buy_queue(state_dir)
     has_existing = bool(meta.get("message_id"))
     active_cnt = sum(1 for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent"))
     if active_cnt == 0 and not has_existing:
@@ -1844,7 +1920,7 @@ def upsert_sc_takes_progress_card(
 
     now_s = int(time.time())
     chk = int(meta.get("check_count") or 0) + (1 if increment_check else 0)
-    text, rows, has_active = render_sc_takes_progress_card(takes, check_count=chk, now_ts=now_s)
+    text, rows, has_active = render_sc_takes_progress_card(takes, check_count=chk, now_ts=now_s, buy_queue=q_doc)
 
     msg_id = None if force_new else meta.get("message_id")
     res: Dict[str, Any] = {"ok": False}
@@ -1914,14 +1990,146 @@ def _fetch_minepoa_chain_id() -> str:
     return CHAIN_ID
 
 
-def _pick_uncontested_book_offers(
+MAKER_FAST_PRICE_GUARDRAIL = 1.25
+
+
+def _fetch_recent_fill_makers(pair: str = "SOL-solana", lookback_s: int = 7 * 86400) -> Dict[str, int]:
+    """Best-effort lookup of makers with recent completed fills on `poaswap.io/api/v1/fills`."""
+    out: Dict[str, int] = {}
+    try:
+        code, body = rest_get("/fills", {"pair": pair, "limit": 50})
+        if code != 200 or not isinstance(body, dict):
+            return out
+        now_s = int(time.time())
+        for f in (body.get("fills") or []):
+            if not isinstance(f, dict):
+                continue
+            ts = int(f.get("fill_ts") or f.get("ts") or 0)
+            if ts and (now_s - ts) > lookback_s:
+                continue
+            m = f.get("maker")
+            addr = str((m.get("addr") if isinstance(m, dict) else m) or f.get("maker_addr") or "").strip()
+            if addr:
+                out[addr] = out.get(addr, 0) + 1
+    except Exception:
+        pass
+    return out
+
+
+def _local_voided_makers(hours: int = 6, state_dir: Optional[Path] = None, now_ts: Optional[int] = None) -> Dict[str, int]:
+    """
+    Count makers whose takes recently timed out (`voided`) on this node within `hours`,
+    ignoring makers who have since filled an order after their last void.
+    """
+    now_s = int(now_ts if now_ts is not None else time.time())
+    cutoff = now_s - max(1, int(hours)) * 3600
+    last_fill_by_maker: Dict[str, int] = {}
+    takes = list_sc_takes(state_dir)
+    for t in takes:
+        maker = str(t.get("maker") or "").strip()
+        if not maker:
+            continue
+        if t.get("stage") == "fill_submitted":
+            ts = int(t.get("updated_at") or t.get("created_at") or 0)
+            if ts > last_fill_by_maker.get(maker, 0):
+                last_fill_by_maker[maker] = ts
+
+    voids: Dict[str, int] = {}
+    for t in takes:
+        if t.get("stage") != "voided":
+            continue
+        maker = str(t.get("maker") or "").strip()
+        if not maker:
+            continue
+        v_ts = int(t.get("voided_at") or t.get("updated_at") or t.get("created_at") or 0)
+        if v_ts < cutoff:
+            continue
+        if last_fill_by_maker.get(maker, 0) > v_ts:
+            continue
+        voids[maker] = voids.get(maker, 0) + 1
+    return voids
+
+
+def _score_maker_responsiveness(
+    ask: Dict[str, Any],
+    recent_fill_makers: Dict[str, int],
+    local_voids: Dict[str, int],
+    *,
+    ignore_local_voids: bool = False,
+) -> Tuple[int, int, str, Dict[str, Any]]:
+    """
+    Score maker responsiveness from live `poaswap.io/api/v1/book` `record.{filled,closed,med_s,thin}`,
+    recent `/fills`, and local voided-take history. Lower `tier` is better (0=fast .. 4=recently timed out).
+    """
+    maker_obj = ask.get("maker")
+    maker_addr = str((maker_obj.get("addr") if isinstance(maker_obj, dict) else maker_obj) or ask.get("maker_addr") or "").strip()
+    rec = ask.get("record") if isinstance(ask.get("record"), dict) else {}
+    filled = int(rec.get("filled") or 0)
+    closed = int(rec.get("closed") or 0)
+    raw_med = rec.get("med_s")
+    med_s = int(raw_med) if isinstance(raw_med, (int, float)) else None
+    thin = bool(rec.get("thin"))
+    v_cnt = 0 if ignore_local_voids else int(local_voids.get(maker_addr, 0))
+    rf_cnt = int(recent_fill_makers.get(maker_addr, 0))
+
+    if v_cnt > 0:
+        tier = 4
+        badge = "🔴 timed out earlier"
+    elif filled > 0 and ((med_s is not None and med_s <= 600) or rf_cnt > 0):
+        tier = 0
+        if med_s is not None:
+            med_lbl = f"~{med_s}s" if med_s < 120 else f"~{max(1, round(med_s / 60))}m"
+            badge = f"🟢 fast ({med_lbl}, {filled} fills)"
+        else:
+            badge = f"🟢 fast ({filled} fills)"
+    elif filled > 0:
+        tier = 1
+        badge = f"🟢 {filled} fills"
+    elif closed == 0:
+        tier = 2
+        badge = "🟡 new maker"
+    else:
+        tier = 3
+        badge = f"🟠 0/{closed} fills"
+
+    med_rank = med_s if med_s is not None else 999999
+    meta = {
+        "maker": maker_addr,
+        "tier": tier,
+        "filled": filled,
+        "closed": closed,
+        "med_s": med_s,
+        "thin": thin,
+        "local_voids": v_cnt,
+        "recent_fills": rf_cnt,
+        "badge": badge,
+    }
+    return tier, med_rank, badge, meta
+
+
+def _maker_is_excluded(maker_addr: str, exclude_makers: set) -> bool:
+    if not exclude_makers or not maker_addr:
+        return False
+    m_low = maker_addr.lower()
+    for ex in exclude_makers:
+        if m_low == ex or (len(ex) >= 10 and m_low.startswith(ex)):
+            return True
+    return False
+
+
+def _pick_uncontested_book_offers_detailed(
     pair: str = "SOL-solana",
     count: int = 1,
     *,
     max_price: Optional[float] = None,
     exclude_ids: Optional[set] = None,
-) -> List[str]:
+    exclude_makers: Optional[set] = None,
+    prefer_fast_makers: bool = True,
+    include_voided_makers: bool = False,
+    state_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
     excl = {str(x).lower() for x in (exclude_ids or set())}
+    excl_makers = {str(x).strip().lower() for x in (exclude_makers or set()) if str(x).strip()}
     code, book = rest_get("/book", {"pair": pair})
     if code != 200 or not isinstance(book, dict):
         return []
@@ -1933,7 +2141,8 @@ def _pick_uncontested_book_offers(
             continue
         if str(p.get("asset") or "").upper() == want_asset and str(p.get("chain") or "").lower() == want_chain:
             asks.extend([a for a in (p.get("asks") or []) if isinstance(a, dict)])
-    cands: List[Tuple[float, str]] = []
+
+    eligible: List[Tuple[float, str, str, Dict[str, Any]]] = []
     for a in asks:
         oid = str(a.get("id") or a.get("offer_id") or "").strip().lower()
         if not oid or oid in excl:
@@ -1943,15 +2152,76 @@ def _pick_uncontested_book_offers(
         payout = a.get("payout") if isinstance(a.get("payout"), dict) else {}
         if payout and str(payout.get("state") or "").lower() != "verified":
             continue
+        maker_obj = a.get("maker")
+        maker_addr = str((maker_obj.get("addr") if isinstance(maker_obj, dict) else maker_obj) or a.get("maker_addr") or "").strip()
+        if _maker_is_excluded(maker_addr, excl_makers):
+            continue
         try:
             px = float(a.get("px") or 0)
         except Exception:
             px = 0.0
         if max_price is not None and px > float(max_price):
             continue
-        cands.append((px, oid))
-    cands.sort(key=lambda x: x[0])
-    return [oid for _, oid in cands[: max(1, int(count))]]
+        eligible.append((px, oid, maker_addr, a))
+
+    if not eligible:
+        return []
+
+    floor_px = min(x[0] for x in eligible)
+    promote_cap = float(max_price) if max_price is not None else (floor_px * MAKER_FAST_PRICE_GUARDRAIL)
+    recent_fill_makers = _fetch_recent_fill_makers(pair) if prefer_fast_makers else {}
+    local_voids = _local_voided_makers(hours=6, state_dir=state_dir)
+
+    scored: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    for px, oid, maker_addr, ask in eligible:
+        tier, med_rank, badge, meta = _score_maker_responsiveness(
+            ask,
+            recent_fill_makers,
+            local_voids,
+            ignore_local_voids=include_voided_makers,
+        )
+        if prefer_fast_makers:
+            price_bucket = 0 if (px <= promote_cap + 1e-12) else 1
+            sort_key: Tuple[Any, ...] = (price_bucket, tier, med_rank, px, oid)
+        else:
+            sort_key = (px, tier, med_rank, oid)
+        scored.append(
+            (
+                sort_key,
+                {
+                    "offer_id": oid,
+                    "px": px,
+                    "maker": maker_addr,
+                    "maker_tier": tier,
+                    "maker_badge": badge,
+                    "maker_meta": meta,
+                },
+            )
+        )
+    scored.sort(key=lambda x: x[0])
+    return [row for _, row in scored[: max(1, int(count))]]
+
+
+def _pick_uncontested_book_offers(
+    pair: str = "SOL-solana",
+    count: int = 1,
+    *,
+    max_price: Optional[float] = None,
+    exclude_ids: Optional[set] = None,
+    exclude_makers: Optional[set] = None,
+    prefer_fast_makers: bool = True,
+    include_voided_makers: bool = False,
+) -> List[str]:
+    rows = _pick_uncontested_book_offers_detailed(
+        pair,
+        count,
+        max_price=max_price,
+        exclude_ids=exclude_ids,
+        exclude_makers=exclude_makers,
+        prefer_fast_makers=prefer_fast_makers,
+        include_voided_makers=include_voided_makers,
+    )
+    return [str(r["offer_id"]) for r in rows]
 
 
 def _inspect_live_offer_for_take(offer_id: str) -> Dict[str, Any]:
@@ -2134,6 +2404,12 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     remaining_cap = max(0, 2 - len(active_for_wallet))
 
     req_offers: List[str] = []
+    picked_meta: Dict[str, Dict[str, Any]] = {}
+    prefer_fast = not bool(getattr(args, "cheapest_only", False))
+    include_voided = bool(getattr(args, "include_voided_makers", False))
+    excl_makers_raw = str(getattr(args, "exclude_maker", None) or "")
+    excl_makers = {x.strip().lower() for x in excl_makers_raw.split(",") if x.strip()}
+
     if getattr(args, "offer", None):
         req_offers = [x.strip().lower() for x in str(args.offer).split(",") if x.strip()]
     elif getattr(args, "auto", False):
@@ -2144,9 +2420,19 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         cnt = min(cnt, remaining_cap)
         pair = str(getattr(args, "pair", "SOL-solana") or "SOL-solana")
         max_px = float(args.max_price) if getattr(args, "max_price", None) is not None else None
-        req_offers = _pick_uncontested_book_offers(pair, cnt, max_price=max_px, exclude_ids=used_offer_ids)
+        detailed = _pick_uncontested_book_offers_detailed(
+            pair,
+            cnt,
+            max_price=max_px,
+            exclude_ids=used_offer_ids,
+            exclude_makers=excl_makers,
+            prefer_fast_makers=prefer_fast,
+            include_voided_makers=include_voided,
+        )
+        req_offers = [str(r["offer_id"]) for r in detailed]
+        picked_meta = {str(r["offer_id"]): r for r in detailed}
         if not req_offers:
-            print(json.dumps({"ok": False, "code": "NO_OPEN_OFFERS", "error": f"No uncontested verified asks found on {pair}."}, indent=2))
+            print(json.dumps({"ok": False, "code": "NO_OPEN_OFFERS", "error": f"No uncontested verified asks found on {pair}" + (f" <= {max_px}/1M POA." if max_px is not None else ".")}, indent=2))
             return 2
     else:
         raise ValueError("Provide --offer <64hex> or --auto [--count 1..2].")
@@ -2273,6 +2559,23 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     )
 
     if args.dry_run or not args.confirm:
+        local_voids = _local_voided_makers(hours=6) if not picked_meta else {}
+        display_items: List[Dict[str, Any]] = []
+        for it, o in zip(plan_items, offers_info):
+            row_d = dict(it)
+            pm = picked_meta.get(it["offer_id"])
+            if pm:
+                row_d["maker"] = pm.get("maker") or o.get("maker") or ""
+                row_d["maker_tier"] = pm.get("maker_tier")
+                row_d["maker_badge"] = pm.get("maker_badge") or ""
+            else:
+                m_addr = str(o.get("maker") or "")
+                row_d["maker"] = m_addr
+                if m_addr and local_voids.get(m_addr, 0) > 0:
+                    row_d["maker_tier"] = 4
+                    row_d["maker_badge"] = "🔴 timed out earlier"
+            display_items.append(row_d)
+
         tok = mint_token(
             binding,
             summary=f"Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA for {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} (receipt-first)",
@@ -2299,7 +2602,8 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             "crypto_wallet": c_alias,
             "crypto_label": c_doc.get("label") or c_alias,
             "crypto_balance": bal_human,
-            "offers": plan_items,
+            "prefer_fast_makers": prefer_fast,
+            "offers": display_items,
             "total_poa_gross": format_micros_to_poa(total_poa_m),
             "total_poa_net": format_micros_to_poa(total_recv_m),
             "total_pay": f"{format_asset_human(total_want_dec)} {offers_info[0]['want_asset']}",
@@ -2308,16 +2612,27 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2))
         if getattr(args, "notify", False):
             o_lines = "\n".join(
-                f"  · {short_id(it['offer_id'], 6, 4)}: {format_poa_human(it['taker_receives_poa'])} POA for {it['want_amount']} {it['want_asset']}"
-                for it in plan_items
+                (
+                    f"  · {short_id(it['offer_id'], 6, 4)}: {format_poa_human(it['taker_receives_poa'])} POA "
+                    f"for {it['want_amount']} {it['want_asset']}"
+                    + (f" · {it['maker_badge']}" if it.get("maker_badge") else "")
+                )
+                for it in display_items
             )
+            wave_ctx = str(getattr(args, "wave_context", None) or "").strip()
+            q_active = load_buy_queue()
+            if not wave_ctx and q_active and q_active.get("active"):
+                wave_ctx = f"{int(q_active.get('completed_fills') or 0)}/{int(q_active.get('target_fills') or 1)} filled"
+            wave_line = f"• Wave Queue: {wave_ctx}\n" if wave_ctx else ""
+            preset_name = "confirm-swap-wave" if (wave_ctx or (q_active and q_active.get("active"))) else "confirm-swap"
             send_preset(
-                "confirm-swap",
+                preset_name,
                 text=(
                     f"⚡ Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA (Safe Receipt-First)\n"
+                    f"{wave_line}"
                     f"• Receive into: {alias}\n"
                     f"• Pay: {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} from {c_doc.get('label') or c_alias} ({bal_human})\n"
-                    f"• Offers ({len(plan_items)}):\n{o_lines}\n"
+                    f"• Offers ({len(display_items)}):\n{o_lines}\n"
                     f"• Safety: Signs offline & holds payment — 0 {offers_info[0]['want_asset']} sent until seller signs release receipt.\n\n"
                     f"Tap ✅ Approve Swap:"
                 ),
@@ -2636,6 +2951,15 @@ def cmd_sc_take_complete(args: argparse.Namespace) -> int:
             receipt=first_url,
             preset="swaps",
         )
+    if ok_cnt > 0:
+        try:
+            maybe_prompt_next_buy_wave(
+                completed_delta=ok_cnt,
+                notify=bool(getattr(args, "notify", False)),
+                force_stage=True,
+            )
+        except Exception:
+            pass
     return 0 if ok_cnt == len(ready) else 2
 
 
@@ -2659,7 +2983,7 @@ def cmd_sc_takes_status(args: argparse.Namespace) -> int:
             send_preset("receipt-ready", text=f"⚡ {len(newly_ready)} Seller Receipt(s) Verified!\n• Tap ✅ Complete Swap Take to pay & claim your POA:")
 
     if getattr(args, "card", False):
-        text, _, _ = render_sc_takes_progress_card(takes)
+        text, _, _ = render_sc_takes_progress_card(takes, buy_queue=load_buy_queue())
         print(text)
         return 0
     clean = [
@@ -2667,6 +2991,182 @@ def cmd_sc_takes_status(args: argparse.Namespace) -> int:
         for t in takes
     ]
     print(json.dumps({"ok": True, "count": len(clean), "newly_ready": len(newly_ready), "takes": clean}, separators=(",", ":")))
+    return 0
+
+
+def maybe_prompt_next_buy_wave(
+    *,
+    completed_delta: int = 0,
+    notify: bool = True,
+    force_stage: bool = False,
+    min_prompt_interval_s: int = 180,
+    state_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Advance the persistent multi-wave buy queue (`buy_queue.json`).
+    NEVER executes unapproved spends — only stages the next dry-run wave + inline Approve Swap button
+    whenever active open takes < 2 and no unexpired approval is already waiting.
+    """
+    import contextlib
+    import io as _io
+
+    q = load_buy_queue(state_dir)
+    if not q or not q.get("active"):
+        return {"active": False, "staged": False}
+
+    now_s = int(time.time())
+    if completed_delta > 0:
+        q["completed_fills"] = int(q.get("completed_fills") or 0) + int(completed_delta)
+        save_buy_queue(q, state_dir)
+
+    tgt = max(1, int(q.get("target_fills") or 1))
+    done = int(q.get("completed_fills") or 0)
+    if done >= tgt:
+        q["active"] = False
+        q["completed_at"] = now_s
+        save_buy_queue(q, state_dir)
+        if notify:
+            send_inline(
+                f"🎉 Multi-Wave Buy Queue Complete! ({done}/{tgt} POA buys filled)\n"
+                f"• Pair: {q.get('pair', 'SOL-solana')} · Wallet: {q.get('wallet') or 'default'}\n"
+                f"• Queue automatically stopped.",
+                [[{"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}, {"text": "💳 Wallet Balances", "callback_data": "psw:balances"}]],
+            )
+        return {"active": False, "completed": True, "completed_fills": done, "target_fills": tgt}
+
+    takes = list_sc_takes(state_dir)
+    want_wallet = q.get("wallet")
+    active_takes = [
+        t for t in takes
+        if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")
+        and (not want_wallet or t.get("taker_wallet") == want_wallet)
+    ]
+    free_slots = max(0, 2 - len(active_takes))
+    if free_slots <= 0:
+        return {"active": True, "staged": False, "reason": "slots_full", "open_takes": len(active_takes)}
+
+    # Never overwrite an unexpired approval already waiting on user tap
+    for pending_op in ("sc_swap_take", "sc_take_complete", "sol_nonce_init"):
+        if _load_active_pending_batches(op=pending_op):
+            return {"active": True, "staged": False, "reason": "pending_approval_exists", "pending_op": pending_op}
+
+    last_prompt = int(q.get("last_prompt_at") or 0)
+    if not force_stage and last_prompt and (now_s - last_prompt) < int(min_prompt_interval_s):
+        return {"active": True, "staged": False, "reason": "cooldown", "wait_s": int(min_prompt_interval_s) - (now_s - last_prompt)}
+
+    remaining = max(1, tgt - done)
+    wave_size = max(1, min(2, int(q.get("wave_size") or 2)))
+    want_cnt = max(1, min(wave_size, free_slots, remaining))
+    next_wave_num = int(q.get("waves_staged") or 0) + 1
+    excl_list = q.get("exclude_makers") or []
+    ns = argparse.Namespace(
+        offer=None,
+        auto=True,
+        pair=str(q.get("pair") or "SOL-solana"),
+        count=want_cnt,
+        max_price=q.get("max_price"),
+        wallet=want_wallet,
+        from_crypto=q.get("from_crypto"),
+        nonce_slot=None,
+        allow_recent_blockhash=False,
+        cheapest_only=not bool(q.get("prefer_fast_makers", True)),
+        exclude_maker=",".join(str(x) for x in excl_list if x) or None,
+        include_voided_makers=False,
+        wave_context=f"Wave #{next_wave_num} · {done}/{tgt} filled",
+        dry_run=True,
+        confirm=None,
+        notify=notify,
+    )
+    buf = _io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cmd_sc_swap_take(ns)
+    parsed: Dict[str, Any] = {}
+    try:
+        parsed = json.loads(buf.getvalue()) if buf.getvalue().strip() else {}
+    except Exception:
+        parsed = {}
+
+    q["last_prompt_at"] = now_s
+    if rc == 0:
+        q["waves_staged"] = next_wave_num
+        save_buy_queue(q, state_dir)
+        return {"active": True, "staged": True, "wave": next_wave_num, "count": want_cnt, "offers": [o.get("offer_id") for o in (parsed.get("offers") or [])]}
+
+    code = str(parsed.get("code") or "STAGE_FAILED")
+    if code in ("INSUFFICIENT_SOL", "INSUFFICIENT_ETH"):
+        q["active"] = False
+        q["stopped_reason"] = code
+        save_buy_queue(q, state_dir)
+        if notify:
+            send_inline(
+                f"⏹️ Wave Queue Paused ({code})\n• {parsed.get('error') or 'Insufficient vault balance for next wave.'}",
+                [[{"text": "💳 Wallet Balances", "callback_data": "psw:balances"}]],
+            )
+        return {"active": False, "staged": False, "code": code, "error": parsed.get("error")}
+
+    save_buy_queue(q, state_dir)
+    return {"active": True, "staged": False, "code": code, "error": parsed.get("error")}
+
+
+def cmd_sc_buy_queue(args: argparse.Namespace) -> int:
+    """Manage the persistent multi-wave POA buy queue (`--start`, `--status`, `--stop`)."""
+    if getattr(args, "stop", False):
+        q = load_buy_queue() or {}
+        q["active"] = False
+        q["stopped_at"] = int(time.time())
+        save_buy_queue(q)
+        out = {"ok": True, "active": False, "completed_fills": int(q.get("completed_fills") or 0), "target_fills": int(q.get("target_fills") or 0)}
+        print(json.dumps(out, indent=2))
+        if getattr(args, "notify", False):
+            send_inline(
+                f"⏹️ Multi-Wave Buy Queue Stopped ({out['completed_fills']}/{out['target_fills']} filled).\n"
+                f"• Any already-open buys stay tracked; no new waves will auto-stage.",
+                [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}]],
+            )
+        return 0
+
+    if getattr(args, "start", False):
+        tgt = max(1, min(50, int(getattr(args, "target_fills", 8) or 8)))
+        wsize = max(1, min(2, int(getattr(args, "wave_size", 2) or 2)))
+        pair = str(getattr(args, "pair", "SOL-solana") or "SOL-solana")
+        max_px = float(args.max_price) if getattr(args, "max_price", None) is not None else None
+        excl_raw = str(getattr(args, "exclude_maker", None) or "")
+        excl_makers = [x.strip() for x in excl_raw.split(",") if x.strip()]
+        now_s = int(time.time())
+        q_doc: Dict[str, Any] = {
+            "active": True,
+            "target_fills": tgt,
+            "completed_fills": 0,
+            "pair": pair,
+            "max_price": max_px,
+            "wallet": getattr(args, "wallet", None),
+            "from_crypto": getattr(args, "from_crypto", None),
+            "wave_size": wsize,
+            "prefer_fast_makers": not bool(getattr(args, "cheapest_only", False)),
+            "exclude_makers": excl_makers,
+            "last_prompt_at": 0,
+            "waves_staged": 0,
+            "created_at": now_s,
+            "updated_at": now_s,
+        }
+        save_buy_queue(q_doc)
+        stage_res = maybe_prompt_next_buy_wave(completed_delta=0, notify=bool(getattr(args, "notify", False)), force_stage=True)
+        if getattr(args, "notify", False) and not stage_res.get("staged"):
+            card_txt, card_rows = render_buy_queue_card(load_buy_queue(), list_sc_takes())
+            send_inline(card_txt, card_rows)
+        print(json.dumps({"ok": True, "queue": load_buy_queue(), "stage": stage_res}, indent=2))
+        return 0
+
+    # Default: --status
+    q = load_buy_queue()
+    takes = list_sc_takes()
+    if getattr(args, "card", False):
+        txt, rows = render_buy_queue_card(q, takes)
+        print(txt)
+        if getattr(args, "notify", False):
+            send_inline(txt, rows)
+        return 0
+    print(json.dumps({"ok": True, "queue": q or {"active": False}}, indent=2))
     return 0
 
 
@@ -3256,10 +3756,13 @@ def main() -> int:
 
     p_sct = sub.add_parser("sc-swap-take", help="Buy POA with self-custody keys (receipt-before-broadcast via coord-req + durable nonce)")
     p_sct.add_argument("--offer", default=None, help="64-hex offer id (or comma-separated up to 2)")
-    p_sct.add_argument("--auto", action="store_true", help="Auto-pick cheapest uncontested verified ask(s) on --pair")
+    p_sct.add_argument("--auto", action="store_true", help="Auto-pick best uncontested verified ask(s) on --pair (prefers fast makers within 1.25x floor)")
     p_sct.add_argument("--pair", default="SOL-solana")
     p_sct.add_argument("--count", type=int, default=1, help="Number of offers to take with --auto (1..2)")
     p_sct.add_argument("--max-price", type=float, default=None, help="Optional max price per 1M POA cap with --auto")
+    p_sct.add_argument("--cheapest-only", action="store_true", help="Ignore maker responsiveness ranking and pick strictly lowest price")
+    p_sct.add_argument("--exclude-maker", default=None, help="Comma-separated maker PoA address(es) or prefixes to skip")
+    p_sct.add_argument("--include-voided-makers", action="store_true", help="Do not penalize makers whose takes recently timed out")
     p_sct.add_argument("--wallet", default=None, help="Receiving PoA wallet alias (default k01)")
     p_sct.add_argument("--from-crypto", default=None, help="Paying crypto wallet alias (default sol-main / evm-main)")
     p_sct.add_argument("--nonce-slot", type=int, default=None, help="Explicit Solana durable nonce slot (0..9)")
@@ -3278,6 +3781,21 @@ def main() -> int:
     p_sts.add_argument("--poll", action="store_true", help="Poll minepoa /api/swap-receipt-read once (>= 10s throttle)")
     p_sts.add_argument("--card", action="store_true")
     p_sts.add_argument("--notify", action="store_true")
+
+    p_sbq = sub.add_parser("sc-buy-queue", help="Multi-wave self-custody POA buy queue (auto-stages next 2-offer wave for 1-tap approval)")
+    p_sbq.add_argument("--start", action="store_true", help="Start/arm a new multi-wave buy queue")
+    p_sbq.add_argument("--status", action="store_true", help="Show current multi-wave buy queue status")
+    p_sbq.add_argument("--stop", action="store_true", help="Stop the active multi-wave buy queue")
+    p_sbq.add_argument("--target-fills", type=int, default=8, help="Total POA buys to complete across waves (1..50)")
+    p_sbq.add_argument("--wave-size", type=int, default=2, help="Offers per wave (1..2)")
+    p_sbq.add_argument("--pair", default="SOL-solana")
+    p_sbq.add_argument("--max-price", type=float, default=None, help="Optional max price per 1M POA cap")
+    p_sbq.add_argument("--wallet", default=None, help="Receiving PoA wallet alias (default k01)")
+    p_sbq.add_argument("--from-crypto", default=None, help="Paying crypto wallet alias (default sol-main)")
+    p_sbq.add_argument("--cheapest-only", action="store_true", help="Pick strictly cheapest asks instead of preferring fast makers")
+    p_sbq.add_argument("--exclude-maker", default=None, help="Comma-separated maker address(es) to exclude")
+    p_sbq.add_argument("--card", action="store_true")
+    p_sbq.add_argument("--notify", action="store_true")
 
     p_cpb = sub.add_parser("confirm-pending", help="Execute the active staged pending action/batch after user taps Approve")
     p_cpb.add_argument(
@@ -3332,6 +3850,7 @@ def main() -> int:
         "sc-swap-take": cmd_sc_swap_take,
         "sc-take-complete": cmd_sc_take_complete,
         "sc-takes-status": cmd_sc_takes_status,
+        "sc-buy-queue": cmd_sc_buy_queue,
         "confirm-pending": cmd_confirm_pending,
         "intent-post": cmd_intent_post,
         "intent-cancel": cmd_intent_cancel,

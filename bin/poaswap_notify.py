@@ -506,6 +506,10 @@ INLINE_ACTION_PRESETS: Dict[str, List[List[Dict[str, str]]]] = {
         [{"text": "✅ Approve Swap", "callback_data": "psw:confirm:swap"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
         [{"text": "🛒 Active Buys", "callback_data": "psw:takes_poll"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
     ],
+    "confirm-swap-wave": [
+        [{"text": "✅ Approve Swap", "callback_data": "psw:confirm:swap"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}],
+    ],
     "confirm-crypto-tx": [
         [{"text": "✅ Approve Crypto Tx", "callback_data": "psw:confirm:crypto"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
         [{"text": "💳 Wallet Balances", "callback_data": "psw:balances"}],
@@ -530,7 +534,8 @@ INLINE_ACTION_PRESETS: Dict[str, List[List[Dict[str, str]]]] = {
         [{"text": "🧹 Cancel Expired Offers", "callback_data": "psw:stage_cancels"}, {"text": "📜 My Swaps", "callback_data": "psw:my_swaps"}],
     ],
     "swaps": [
-        [{"text": "⚡ Buy Cheapest 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+        [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔁 Auto-Wave (8 asks)", "callback_data": "psw:queue_start:8"}],
+        [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}],
         [{"text": "🧹 Cancel Expired Offers", "callback_data": "psw:stage_cancels"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
     ],
     "sc-take-progress": [

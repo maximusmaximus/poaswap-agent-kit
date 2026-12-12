@@ -35,7 +35,8 @@ ALWAYS run ONE flat command with literal paths (NEVER `$HOME`, `cd &&`, `;`, `|`
 ## 2. One-Shot Buy, Sell, Batch & Approval Commands
 
 NEVER write throwaway loops or self-confirm tokens! Run `--dry-run --notify` and **STOP** for the user's button tap:
-- **Buy POA (self-custody, receipt-first — 1 call!):** `poaswap_exec.py sc-swap-take --auto --count 2 --dry-run --notify` (or `--offer <id>`; auto-stages 1-time refundable Solana nonce setup if needed; posts a **Live POA Buy Progress Card** edited in-place every ~1m with check count & inline `🔄 Check Now` / `✅ Complete Swap Take`!). Manual refresh: `poaswap_exec.py sc-takes-status --poll --notify --card`.
+- **Buy POA (receipt-first, fast-maker priority — 1 call!):** `poaswap_exec.py sc-swap-take --auto --count 2 --dry-run --notify` (prefers fast/proven makers within `1.25x` floor & skips timed-out makers; flags: `--max-price`, `--cheapest-only`, `--exclude-maker`, `--offer <id>`; posts in-place **Live POA Buy Progress Card** with check count & inline `🔄 Check Now` / `✅ Complete Swap Take`!). Refresh: `sc-takes-status --poll --notify --card`.
+- **Multi-wave buy queue (N asks, 2/wave):** `poaswap_exec.py sc-buy-queue --start --target-fills 8 [--max-price P] --notify` (auto-stages next wave's inline `✅ Approve Swap` on fill/expiry — 0 unapproved spends; `--status --card` / `--stop --notify`).
 - **Sell POA:** `poaswap_exec.py sc-offer-create --wallet <alias> --amount <POA> --chain solana --asset SOL --want-amount <SOL> --ttl 86400 --dry-run --notify` (OMIT `--to` — auto-uses wallet's verified chain address!).
 - **Verify chain link:** `poaswap_exec.py sc-chains-update --wallet <alias> --crypto-wallet <sol_alias> --dry-run --notify` (auto-signs `poa-owns`; blocks unverified overwrites).
 - **Cancel ALL expired offers:** `poaswap_exec.py sc-cancels-batch --auto-expired --dry-run --notify` (`--offline-verify` only if dry-submit times out).

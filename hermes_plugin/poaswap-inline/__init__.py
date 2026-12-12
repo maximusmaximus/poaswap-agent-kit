@@ -239,7 +239,9 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
         chk = int(meta.get("check_count") or 0) + (1 if polled else 0)
         now_s = int(time.time())
         takes_latest = poaswap_exec.list_sc_takes()
-        text, rows, has_active = poaswap_exec.render_sc_takes_progress_card(takes_latest, check_count=chk, now_ts=now_s)
+        text, rows, has_active = poaswap_exec.render_sc_takes_progress_card(
+            takes_latest, check_count=chk, now_ts=now_s, buy_queue=poaswap_exec.load_buy_queue()
+        )
         if has_active and message_id:
             poaswap_exec._atomic_write_state(
                 p_path,
@@ -258,6 +260,7 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             poaswap_exec.cmd_sc_swap_take,
             argparse.Namespace(
                 offer=None, auto=True, pair="SOL-solana", count=2, max_price=None,
+                cheapest_only=False, exclude_maker=None, include_voided_makers=False,
                 wallet=None, from_crypto=None, nonce_slot=None, allow_recent_blockhash=False,
                 dry_run=True, confirm=None, notify=True,
             ),
@@ -273,6 +276,43 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             return {"ok": True, "mode": "toast_only", "toast": "🔧 Nonce setup staged below!"}
         err = str(parsed.get("error") or out[:220] or "Unable to stage buy.")
         return {"ok": False, "mode": "reply", "toast": "Could not stage buy", "text": f"⚠️ {err}", "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}]]}
+
+    if action.startswith("psw:queue_start:"):
+        try:
+            tgt = max(1, min(50, int(action.split(":", 2)[2].strip())))
+        except Exception:
+            tgt = 8
+        rc, out = _run_captured(
+            poaswap_exec.cmd_sc_buy_queue,
+            argparse.Namespace(
+                start=True, status=False, stop=False, target_fills=tgt, wave_size=2,
+                pair="SOL-solana", max_price=None, wallet=None, from_crypto=None,
+                cheapest_only=False, exclude_maker=None, card=False, notify=True,
+            ),
+        )
+        if rc == 0:
+            return {"ok": True, "mode": "toast_only", "toast": f"🔁 {tgt}-ask wave queue armed!"}
+        return {"ok": False, "mode": "reply", "toast": "Queue start failed", "text": f"⚠️ Could not start wave queue: {out[:200]}", "inline_rows": None}
+
+    if action == "psw:queue_stop":
+        _run_captured(
+            poaswap_exec.cmd_sc_buy_queue,
+            argparse.Namespace(start=False, status=False, stop=True, notify=False),
+        )
+        q_now = poaswap_exec.load_buy_queue() or {}
+        done_n = int(q_now.get("completed_fills") or 0)
+        tgt_n = int(q_now.get("target_fills") or 0)
+        return {
+            "ok": True,
+            "mode": "edit",
+            "toast": "⏹️ Wave queue stopped",
+            "text": f"⏹️ Multi-Wave Buy Queue stopped ({done_n}/{tgt_n} filled). Already-open buys remain tracked.",
+            "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}]],
+        }
+
+    if action == "psw:queue_status":
+        txt, rows = poaswap_exec.render_buy_queue_card(poaswap_exec.load_buy_queue(), poaswap_exec.list_sc_takes())
+        return {"ok": True, "mode": "reply", "toast": "Queue status", "text": txt, "inline_rows": rows}
 
     if action == "psw:stage_cancels":
         rc, out = _run_captured(

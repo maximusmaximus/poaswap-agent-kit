@@ -332,12 +332,15 @@ def process_swaps(q: Dict[str, Any]) -> Dict[str, Any]:
 def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
     """
     Poll awaiting_receipt self-custody POA buys (`POST /api/swap-receipt-read` via signed coord-req),
-    verify maker receipts cryptographically offline, stage 1-tap `pending_sc_complete.json`, and
-    send `receipt-ready` Telegram buttons (or clean 0-SOL-spent voided alerts).
+    verify maker receipts cryptographically offline, stage 1-tap `pending_sc_complete.json`,
+    send `receipt-ready` Telegram buttons (or clean 0-SOL-spent voided alerts), and auto-stage
+    the next wave of any active `sc-buy-queue` whenever slots free up (NEVER unapproved spends).
     """
     from poaswap_exec import (
         _stage_sc_complete_pointer,
         list_sc_takes,
+        load_buy_queue,
+        maybe_prompt_next_buy_wave,
         poll_sc_take_receipt,
         save_sc_take,
         upsert_sc_takes_progress_card,
@@ -345,6 +348,10 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
 
     takes = list_sc_takes()
     if not takes:
+        q_doc = load_buy_queue()
+        if q_doc and q_doc.get("active"):
+            wres = maybe_prompt_next_buy_wave(completed_delta=0, notify=True, force_stage=False)
+            return {"checked": 0, "receipt_ready": 0, "voided": 0, "wave_queue": wres}
         return {"checked": 0, "receipt_ready": 0, "voided": 0}
     checked = 0
     newly_ready: List[Dict[str, Any]] = []
@@ -392,7 +399,15 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
         lines.append("\nTap ✅ Complete Swap Take to send payment & claim your POA:")
         send_preset("receipt-ready", text="\n".join(lines))
 
-    return {"checked": checked, "receipt_ready": len(newly_ready), "voided": voided}
+    wave_res: Dict[str, Any] = {}
+    q_doc = load_buy_queue()
+    if q_doc and q_doc.get("active") and not newly_ready:
+        wave_res = maybe_prompt_next_buy_wave(completed_delta=0, notify=True, force_stage=(voided > 0))
+
+    rep_out: Dict[str, Any] = {"checked": checked, "receipt_ready": len(newly_ready), "voided": voided}
+    if wave_res:
+        rep_out["wave_queue"] = wave_res
+    return rep_out
 
 
 def main() -> int:

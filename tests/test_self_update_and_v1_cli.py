@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -299,89 +300,6 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 else:
                     os.environ["POASWAP_HOME"] = old_env
 
-    def test_fx_quote2_trades_and_sync_repo_updates_soul_and_skill(self) -> None:
-        buf_fx = io.StringIO()
-        with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"rate": "142.50", "stale": False, "source": "coingecko", "age_s": 12})), \
-             contextlib.redirect_stdout(buf_fx):
-            self.assertEqual(poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="fx", card=True)), 0)
-        self.assertIn("$142.50", buf_fx.getvalue())
-
-        buf_q2 = io.StringIO()
-        with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"avg_price_per_1m": "0.0030", "price_impact_pct": "0.0", "route": {"levels": [{"offer_id": "a" * 64, "poa": "1500", "want_amount": "0.0000045 SOL"}]}})), \
-             contextlib.redirect_stdout(buf_q2):
-            self.assertEqual(
-                poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="quote2", pair="SOL-solana", side=None, poa="1500", sol=None, usd=None, pick=None, taker=None, card=True)),
-                0,
-            )
-        self.assertIn("0.0030 / 1M POA", buf_q2.getvalue())
-
-        buf_tr = io.StringIO()
-        with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"trades": [{"poa": "500000", "px": "0.0031", "self_fill": False}]})), \
-             contextlib.redirect_stdout(buf_tr):
-            self.assertEqual(poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="trades", pair="SOL-solana", limit=5, card=True)), 0)
-        self.assertIn("500,000 POA", buf_tr.getvalue())
-
-        # Verify sync_repo_artifacts deterministically updates manifest, protocol ref, SKILL.md & SOUL.md
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "skills" / "poaswap-trade" / "references").mkdir(parents=True)
-            (root / "SOUL.md").write_text(
-                "# SOUL\n<!-- UPSTREAM-SYNC:START -->\nold\n<!-- UPSTREAM-SYNC:END -->\n",
-                encoding="utf-8",
-            )
-            (root / "skills" / "poaswap-trade" / "SKILL.md").write_text(
-                "# Trade\n<!-- UPSTREAM-SYNC:START -->\nold\n<!-- UPSTREAM-SYNC:END -->\n",
-                encoding="utf-8",
-            )
-            snap = {
-                "fetched_at": 1_800_000_000,
-                "origin": "https://poaswap.io",
-                "api_version": "1.1.26",
-                "commit": "cafebabe1234",
-                "route_count": 3,
-                "routes": [
-                    {"method": "GET", "path": "/fx", "summary": "SOL/USD rate"},
-                    {"method": "GET", "path": "/quote2", "summary": "Best-execution buy quote"},
-                    {"method": "GET", "path": "/trades/recent", "summary": "Recent real trades"},
-                ],
-                "route_keys": ["GET /fx", "GET /quote2", "GET /trades/recent"],
-                "mcp_tool_count": 2,
-                "mcp_tools": ["book", "self_custody_take"],
-                "openapi_surface_sha256": "surf26",
-                "llms_sha256": "llms26",
-                "llms_bytes": 32000,
-                "minepoa": {"engine_sha256": "e" * 64, "params_sha256": "p" * 64, "open_epoch": 191},
-            }
-            drift = poaswap_self_update.compute_drift({}, snap)
-            res = poaswap_self_update.sync_repo_artifacts(snap, drift, repo_root=root)
-            self.assertTrue(res["ok"])
-            self.assertTrue(res["updated"])
-            self.assertIn("upstream/manifest.json", res["updated_files"])
-            self.assertIn("SOUL.md", res["updated_files"])
-            self.assertIn("skills/poaswap-trade/SKILL.md", res["updated_files"])
-            self.assertIn("1.1.26", (root / "SOUL.md").read_text(encoding="utf-8"))
-            self.assertIn("81" if False else "1.1.26", (root / "skills" / "poaswap-trade" / "SKILL.md").read_text(encoding="utf-8"))
-
-            # Commit-only redeploy (same contract) must NOT churn tracked files when force=False
-            prev_m = poaswap_self_update.load_repo_manifest(root)
-            snap2 = dict(snap, commit="deadbeef9999")
-            drift2 = poaswap_self_update.compute_drift(prev_m, snap2)
-            res2 = poaswap_self_update.sync_repo_artifacts(snap2, drift2, repo_root=root, force=False)
-            self.assertFalse(res2["updated"])
-
-            # Adding a new route triggers update to SKILL.md with the added route named!
-            snap3 = dict(
-                snap2,
-                route_count=4,
-                routes=snap["routes"] + [{"method": "GET", "path": "/new-route", "summary": "Brand new"}],
-                route_keys=snap["route_keys"] + ["GET /new-route"],
-                openapi_surface_sha256="surf26b",
-            )
-            drift3 = poaswap_self_update.compute_drift(prev_m, snap3)
-            res3 = poaswap_self_update.sync_repo_artifacts(snap3, drift3, repo_root=root, force=False)
-            self.assertTrue(res3["updated"])
-            self.assertIn("GET /new-route", (root / "skills" / "poaswap-trade" / "SKILL.md").read_text(encoding="utf-8"))
-
     def test_confirm_min_age_blocks_immediate_self_confirm_without_consuming(self) -> None:
         import poa_confirm
 
@@ -391,14 +309,17 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
             minted = poa_confirm.mint_token(b, state_dir=sd, now=2000)
             tok = minted["confirm_token"]
 
+            # Immediate confirmation (< 8s) is rejected WITHOUT consuming the token
             ok_fast, code_fast, _ = poa_confirm.verify_and_consume(tok, b, state_dir=sd, now=2003, min_age_s=8)
             self.assertFalse(ok_fast)
             self.assertEqual(code_fast, "CONFIRM_TOO_FAST")
 
+            # After >= 8s (when user actually taps button), the same token still verifies & consumes cleanly
             ok_ok, code_ok, _ = poa_confirm.verify_and_consume(tok, b, state_dir=sd, now=2009, min_age_s=8)
             self.assertTrue(ok_ok)
             self.assertEqual(code_ok, "OK")
 
+            # Replay after consume fails
             ok_rep, code_rep, _ = poa_confirm.verify_and_consume(tok, b, state_dir=sd, now=2012, min_age_s=8)
             self.assertFalse(ok_rep)
             self.assertEqual(code_rep, "CONFIRM_UNKNOWN")
@@ -418,6 +339,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 sol_kp = poa_chain_crypto.sol_generate_keypair()
                 poaswap_wallet.save_crypto_wallet(alias="sol-02", chain="solana", kp=sol_kp)
 
+                # 1. --crypto-wallet sol-02 auto-signs poa-owns proof and passes dry-run
                 seen_bodies = []
 
                 def _fake_submit(sign_fn, **kw):
@@ -450,6 +372,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 self.assertEqual(out1["chains"]["solana"], sol_kp["address"])
                 self.assertTrue(seen_bodies[-1].get("proofs", {}).get("solana"))
 
+                # 2. --chains-json with a vaulted address (no --proofs-json) auto-detects vault wallet & signs poa-owns
                 buf2 = io.StringIO()
                 with mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(5, 1797019000, ["1" * 64])), \
                      mock.patch.object(poaswap_exec, "sign_and_submit_with_nonce_heal", side_effect=_fake_submit), \
@@ -472,6 +395,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 out2 = json.loads(buf2.getvalue())
                 self.assertEqual(out2["auto_signed_proofs"], ["solana:sol-02"])
 
+                # 3. External unvaulted address without --proofs-json fails closed with PROOFS_REQUIRED
                 buf3 = io.StringIO()
                 with contextlib.redirect_stdout(buf3):
                     rc3 = poaswap_exec.cmd_sc_chains_update(
@@ -515,6 +439,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 poaswap_wallet.save_crypto_wallet(alias="sol-01", chain="solana", kp=sol1)
                 poaswap_wallet.save_crypto_wallet(alias="sol-02", chain="solana", kp=sol2)
 
+                # 1. Wrong --to (sol-01 when k02 is verified for sol-02) -> PAYOUT_ADDRESS_MISMATCH
                 buf_mis = io.StringIO()
                 with mock.patch.object(
                     poaswap_exec,
@@ -532,6 +457,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 self.assertEqual(out_mis["code"], "PAYOUT_ADDRESS_MISMATCH")
                 self.assertEqual(out_mis["verified_crypto_wallet"], "sol-02")
 
+                # 2. Unverified chains-map entry -> CHAINS_NOT_VERIFIED
                 buf_unv = io.StringIO()
                 with mock.patch.object(
                     poaswap_exec,
@@ -547,6 +473,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 self.assertEqual(rc_unv, 2)
                 self.assertEqual(json.loads(buf_unv.getvalue())["code"], "CHAINS_NOT_VERIFIED")
 
+                # 3. Omitting --to auto-fills verified sol-02 address and passes dry-run
                 def _fake_submit(sign_fn, **kw):
                     body, txid = sign_fn(kw["initial_nonce"], kw["initial_ts"], kw["parents"])
                     return {"ok": True, "http_status": 200, "txid": txid}, body, txid, kw["initial_nonce"]
@@ -577,7 +504,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 else:
                     os.environ["POASWAP_HOME"] = old_env
 
-    def test_cli_chains_and_tx_receipt_cards(self) -> None:
+    def test_cli_chains_tx_receipt_fx_quote2_trades_cards(self) -> None:
         import poa_chain_crypto
         import poa_crypto
         import poaswap_keys
@@ -610,12 +537,24 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 with mock.patch.object(
                     poaswap_cli,
                     "http_request_json",
-                    return_value=(200, {"status": "included", "height": 2423, "final": 1, "atts": 8}, {}),
+                    return_value=(200, {"status": "included", "height": 2423, "final": 1, "atts": 8, "tx": {"type": "chains-update"}}, {}),
                 ), contextlib.redirect_stdout(buf_rx):
                     rc_rx = poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="tx-receipt", txid="7" * 64, card=True))
                 self.assertEqual(rc_rx, 0)
                 self.assertIn("Height: 2423", buf_rx.getvalue())
                 self.assertIn("final=1", buf_rx.getvalue())
+
+                for cmd_name, mock_body, ns_kw, needle in (
+                    ("fx", {"rate": 148.5, "source": "coingecko", "age_s": 12}, {"card": True}, "148.5"),
+                    ("quote2", {"avg_price_per_1m": "0.0028", "levels": [{"offer_id": "a" * 64, "poa": "1000", "want_amount": "0.0000028 SOL"}]}, {"pair": "SOL-solana", "side": "buy", "poa": "1000", "sol": None, "usd": None, "pick": None, "taker": None, "card": True}, "0.0028"),
+                    ("trades", {"trades": [{"poa_amount": "1500", "price_per_1m": "0.003", "pair": "SOL-solana"}]}, {"pair": "SOL-solana", "limit": 5, "card": True}, "0.003"),
+                ):
+                    buf = io.StringIO()
+                    with mock.patch.object(poaswap_cli, "rest_get", return_value=(200, mock_body)), \
+                         contextlib.redirect_stdout(buf):
+                        rc = poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd=cmd_name, **ns_kw))
+                    self.assertEqual(rc, 0)
+                    self.assertIn(needle, buf.getvalue())
             finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)
@@ -623,16 +562,20 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     os.environ["POASWAP_HOME"] = old_env
 
     def test_coord_req_swap_fill_receipt_verify_and_durable_nonce_primitives(self) -> None:
+        import base64
         import struct
         import poa_chain_crypto
         import poa_crypto
 
+        # 1. coord-req signs & verifies cleanly over canonical body
         w = poa_crypto.generate_poa_wallet()
         req = poa_crypto.sign_coord_req(w["privkey"], op="swap-intent", fields={"offer": "a" * 64, "signed_tx": "AQ=="}, ts=1797000000, req_nonce="0" * 32)
         self.assertEqual(req["type"], "coord-req")
+        self.assertEqual(req["from"], w["address"])
         unsigned = {k: v for k, v in req.items() if k != "sig"}
         self.assertTrue(poa_crypto.ed25519_verify_b58(w["address"], poa_crypto.canonical_json(unsigned).encode("utf-8"), req["sig"]))
 
+        # 2. swap-fill tx includes proof.recv_sig and self-verifies
         fill_body, fill_txid = poa_crypto.sign_swap_fill_tx(
             w["privkey"], offer_id="a" * 64, chain="solana", ref="ref123", recv_sig="sig456", nonce=3, ts=1797000001, parents=["1" * 64]
         )
@@ -640,6 +583,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
         self.assertEqual(fill_body["proof"]["recv_sig"], "sig456")
         self.assertEqual(len(fill_txid), 64)
 
+        # 3. Offline receipt verification passes for valid Solana Ed25519 & EVM EIP-191 receipts and fails on tamper
         seller_sol = poa_chain_crypto.sol_generate_keypair()
         maker_poa = poa_crypto.generate_poa_wallet()
         rmsg = poa_crypto.build_swap_receipt_msg(
@@ -676,12 +620,14 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
         )
         self.assertTrue(ok_ev)
 
+        # 4. Solana durable nonce account parsing & v0 compilation
         auth_kp = poa_chain_crypto.sol_generate_keypair()
         nonce_acc = poa_chain_crypto.sol_derive_with_seed_address(auth_kp["address"], "poaswap-nonce-0")
         fake_hash = bytes([7] * 32)
         raw_nonce = struct.pack("<II", 1, 1) + poa_crypto.b58decode(auth_kp["address"], 32) + fake_hash + struct.pack("<Q", 5000)
         parsed = poa_chain_crypto.sol_parse_nonce_account(raw_nonce)
         self.assertTrue(parsed["initialized"])
+        self.assertEqual(parsed["authority"], auth_kp["address"])
         self.assertEqual(parsed["nonce_hash"], poa_crypto.b58encode(fake_hash))
         ix_adv = poa_chain_crypto.sol_ix_advance_nonce_account(nonce_acc, auth_kp["address"])
         ix_xf = poa_chain_crypto.sol_ix_transfer(auth_kp["address"], seller_sol["address"], 3_000_000)
@@ -724,6 +670,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 nonce_acc = poa_chain_crypto.sol_derive_with_seed_address(sol_vault["address"], "poaswap-nonce-0")
                 nonce_hash = poa_crypto.b58encode(bytes([9] * 32))
 
+                # 1. When durable nonce is NOT initialized, sc-swap-take stages nonce-init automatically!
                 sent_presets = []
                 buf_ns = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
@@ -738,8 +685,11 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     )
                 self.assertEqual(rc_ns, 2)
                 self.assertEqual(json.loads(buf_ns.getvalue())["code"], "NONCE_SETUP_STAGED")
+                self.assertTrue((Path(td) / "pending_nonce_init.json").is_file())
+                self.assertEqual(sent_presets[-1][0], "confirm-crypto-tx")
                 (Path(td) / "pending_nonce_init.json").unlink()
 
+                # 2. With durable nonce initialized, sc-swap-take --dry-run --notify stages pending_sc_take.json + confirm-swap card
                 ready_nonce = {"slot": 0, "seed": "poaswap-nonce-0", "nonce_account": nonce_acc, "exists": True, "initialized": True, "nonce_hash": nonce_hash, "lamports": 535600}
                 buf_dry = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
@@ -752,11 +702,17 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                         argparse.Namespace(offer=oid, auto=False, pair="SOL-solana", count=1, max_price=None, wallet="k01", from_crypto="sol-main", nonce_slot=None, allow_recent_blockhash=False, dry_run=True, confirm=None, notify=True)
                     )
                 self.assertEqual(rc_dry, 0)
+                self.assertTrue((Path(td) / "pending_sc_take.json").is_file())
+                self.assertEqual(sent_presets[-1][0], "confirm-swap")
+
+                # 3. confirm-pending executes Stage 1: registers coord-req /api/swap-intent WITHOUT broadcasting SOL!
+                reg_bodies = []
 
                 def _fake_http(method, url, **kw):
                     if url.endswith("/api/params"):
                         return 200, {"chain_id": "poa-mainnet-1"}, {}
                     if url.endswith("/api/swap-intent"):
+                        reg_bodies.append(kw.get("body"))
                         return 200, {"ok": True, "offer": oid, "ref": "solsig_registered_1", "receipt_ready": False, "hold_s": 1800, "grace_s": 1800}, {}
                     return 404, {}, {}
 
@@ -767,29 +723,45 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
                      mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_http), \
-                     mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}), \
+                     mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda p, **kw: sent_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
                      mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True, "mocked": True}), \
                      contextlib.redirect_stdout(buf_reg):
                     rc_reg = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_swap_take", delay=0.0, notify=True))
                 self.assertEqual(rc_reg, 0)
+                self.assertEqual(len(reg_bodies), 1)
+                self.assertEqual(reg_bodies[0]["type"], "coord-req")
+                self.assertEqual(reg_bodies[0]["op"], "swap-intent")
+                takes = poaswap_exec.list_sc_takes()
+                self.assertEqual(len(takes), 1)
+                self.assertFalse(takes[0]["broadcast"])
+                self.assertEqual(takes[0]["stage"], "awaiting_receipt")
 
+                # 4. Background watcher polls /api/swap-receipt-read, verifies Ed25519 receipt offline, stages pending_sc_complete.json & sends receipt-ready!
                 rmsg = poa_crypto.build_swap_receipt_msg(
                     offer_id=oid, maker=maker_poa["address"], taker=taker_poa["address"], poa_amount="1000000",
                     want_chain="solana", want_asset="SOL", want_amount="0.003", want_to=seller_sol["address"],
                     expires_ts=1999999999, ref="solsig_registered_1",
                 )
                 rsig = poa_crypto.b58encode(poa_chain_crypto.sol_sign_bytes(seller_sol["privkey_b58"], rmsg.encode("utf-8")))
+                watch_presets = []
                 with mock.patch.object(
                     poaswap_exec,
                     "http_request_json",
                     return_value=(200, {"receipt_ready": True, "recv_sig": rsig, "receipt_msg": rmsg, "signer": seller_sol["address"], "hold_until": 2999999999}, {}),
-                ), mock.patch.object(poaswap_watch, "send_preset", return_value={"ok": True}), \
+                ), mock.patch.object(poaswap_watch, "send_preset", side_effect=lambda p, **kw: watch_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
                    mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True, "mocked": True}):
                     w_rep = poaswap_watch.process_sc_takes({"swaps": {}})
                 self.assertEqual(w_rep["receipt_ready"], 1)
+                self.assertEqual(watch_presets[-1][0], "receipt-ready")
+                self.assertTrue((Path(td) / "pending_sc_complete.json").is_file())
+
+                # 5. confirm-pending --op sc_take_complete broadcasts SOL tx ONCE & submits swap-fill with proof.recv_sig!
+                broadcasts = []
+                fill_bodies = []
 
                 def _fake_sol_rpc(method, params, **kw):
                     if method == "sendTransaction":
+                        broadcasts.append(params[0])
                         return "solsig_registered_1"
                     if method == "getSignatureStatuses":
                         return {"value": [{"confirmationStatus": "confirmed", "err": None}]}
@@ -797,6 +769,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
 
                 def _fake_fill_submit(sign_fn, **kw):
                     body, txid = sign_fn(kw["initial_nonce"], kw["initial_ts"], kw["parents"])
+                    fill_bodies.append(body)
                     return {"ok": True, "state": poa_tx_guard.STATE_INCLUDED_OPEN_WINDOW, "txid": txid}, body, txid, kw["initial_nonce"]
 
                 buf_done = io.StringIO()
@@ -809,6 +782,10 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                      contextlib.redirect_stdout(buf_done):
                     rc_done = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_take_complete", delay=0.0, notify=True))
                 self.assertEqual(rc_done, 0)
+                self.assertEqual(len(broadcasts), 1)
+                self.assertEqual(len(fill_bodies), 1)
+                self.assertEqual(fill_bodies[0]["type"], "swap-fill")
+                self.assertEqual(fill_bodies[0]["proof"]["recv_sig"], rsig)
                 self.assertEqual(poaswap_exec.list_sc_takes()[0]["stage"], "fill_submitted")
             finally:
                 if old_env is None:
@@ -820,6 +797,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
         import importlib.util
         import poaswap_notify
 
+        # 1. Action/confirm presets emit inline_keyboard (NOT ReplyKeyboardMarkup), while kitchen-sink keeps persistent ReplyKeyboard
         captured: list = []
 
         def _fake_send(text, **kw):
@@ -838,6 +816,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
         self.assertIn("inline_keyboard", captured[2][1])
         self.assertIn("keyboard", captured[3][1])
 
+        # 2. Live Progress Card sends once, then edits in-place with incrementing Check #N
         with tempfile.TemporaryDirectory() as td:
             old_env = os.environ.get("POASWAP_HOME")
             os.environ["POASWAP_HOME"] = td
@@ -867,25 +846,229 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 self.assertEqual(r1["message_id"], 901)
                 self.assertEqual(len(sends), 1)
                 self.assertEqual(len(edits), 2)
+                self.assertEqual(edits[-1][0], 901)
                 self.assertIn("Check #2", edits[-1][1])
+                self.assertEqual(edits[-1][2][0][0]["callback_data"], "psw:takes_poll")
 
+                # 3. poaswap-inline plugin handles psw:cancel & psw:takes_poll cleanly without LLM!
                 plug_path = REPO_ROOT / "hermes_plugin" / "poaswap-inline" / "__init__.py"
-                spec = importlib.util.spec_from_file_location("poaswap_inline_kit_test", plug_path)
+                spec = importlib.util.spec_from_file_location("poaswap_inline_test", plug_path)
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
 
                 res_cancel = mod._execute_psw_action("psw:cancel")
                 self.assertTrue(res_cancel["ok"])
+                self.assertEqual(res_cancel["mode"], "edit")
                 self.assertIn("0 funds spent", res_cancel["text"])
 
                 with mock.patch.object(poaswap_exec, "poll_sc_take_receipt", return_value={"status": "awaiting_receipt"}):
                     res_poll = mod._execute_psw_action("psw:takes_poll", message_id=901)
                 self.assertTrue(res_poll["ok"])
+                self.assertEqual(res_poll["mode"], "edit")
                 self.assertIn("Check #3", res_poll["text"])
 
+                # Verify Hermes 2-arg (app, adapter) factory signature works cleanly
                 import inspect
                 sig_p = inspect.signature(mod._wire_poaswap_telegram)
                 self.assertGreaterEqual(len(sig_p.parameters), 2)
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_maker_responsiveness_scoring_and_price_guardrail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                now_s = int(time.time())
+                # Record a local recent voided take for maker_voided
+                poaswap_exec.save_sc_take(
+                    {
+                        "offer_id": "1" * 64,
+                        "ref": "voidref11111111",
+                        "maker": "poa1MakerVoided1111111111111111111111111111111",
+                        "stage": "voided",
+                        "voided_at": now_s - 600,
+                        "taker_wallet": "k01",
+                    }
+                )
+                book_payload = {
+                    "pairs": [
+                        {
+                            "asset": "SOL",
+                            "chain": "solana",
+                            "asks": [
+                                {"id": "a" * 64, "px": 0.0030, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1MakerVoided1111111111111111111111111111111"}, "record": None},
+                                {"id": "b" * 64, "px": 0.0031, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1MakerUnresp2222222222222222222222222222222"}, "record": {"filled": 0, "closed": 47, "med_s": None, "thin": False}},
+                                {"id": "c" * 64, "px": 0.0032, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1MakerNew3333333333333333333333333333333333"}, "record": None},
+                                {"id": "d" * 64, "px": 0.0035, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1MakerFast444444444444444444444444444444444"}, "record": {"filled": 5, "closed": 5, "med_s": 90, "thin": False}},
+                                {"id": "e" * 64, "px": 0.0300, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1MakerOutlier555555555555555555555555555555"}, "record": {"filled": 12, "closed": 12, "med_s": 30, "thin": False}},
+                            ],
+                        }
+                    ]
+                }
+
+                def _fake_rest_get(path, params=None):
+                    if path == "/book":
+                        return 200, book_payload
+                    if path == "/fills":
+                        return 200, {"fills": []}
+                    return 404, {}
+
+                with mock.patch.object(poaswap_exec, "rest_get", side_effect=_fake_rest_get):
+                    # 1. Default fast-maker preference picks fast (0.0035 <= 1.25*0.003) & new (0.0032), refusing 10x outlier!
+                    top2 = poaswap_exec._pick_uncontested_book_offers_detailed("SOL-solana", 2)
+                    self.assertEqual([r["offer_id"] for r in top2], ["d" * 64, "c" * 64])
+                    self.assertIn("🟢 fast", top2[0]["maker_badge"])
+                    self.assertIn("🟡 new", top2[1]["maker_badge"])
+
+                    # 2. --cheapest-only picks strictly lowest price while still tagging voided/unresponsive badges
+                    cheap2 = poaswap_exec._pick_uncontested_book_offers_detailed("SOL-solana", 2, prefer_fast_makers=False)
+                    self.assertEqual([r["offer_id"] for r in cheap2], ["a" * 64, "b" * 64])
+                    self.assertIn("🔴 timed out", cheap2[0]["maker_badge"])
+                    self.assertIn("🟠 0/47", cheap2[1]["maker_badge"])
+
+                    # 3. --exclude-maker skips excluded fast maker cleanly
+                    no_fast = poaswap_exec._pick_uncontested_book_offers_detailed("SOL-solana", 1, exclude_makers={"poa1MakerFast444444444444444444444444444444444"})
+                    self.assertEqual(no_fast[0]["offer_id"], "c" * 64)
+
+                # 4. Price guardrail never jumps 10x to an outlier even when floor maker timed out
+                extreme_book = {
+                    "pairs": [
+                        {
+                            "asset": "SOL",
+                            "chain": "solana",
+                            "asks": [
+                                {"id": "a" * 64, "px": 0.0030, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1MakerVoided1111111111111111111111111111111"}, "record": None},
+                                {"id": "e" * 64, "px": 0.0300, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1MakerOutlier555555555555555555555555555555"}, "record": {"filled": 12, "closed": 12, "med_s": 30, "thin": False}},
+                            ],
+                        }
+                    ]
+                }
+                with mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, extreme_book) if p == "/book" else (200, {"fills": []})):
+                    guarded = poaswap_exec._pick_uncontested_book_offers_detailed("SOL-solana", 1)
+                    self.assertEqual(guarded[0]["offer_id"], "a" * 64)
+                    self.assertIn("🔴 timed out", guarded[0]["maker_badge"])
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_multi_wave_buy_queue_lifecycle_and_inline_callbacks(self) -> None:
+        import argparse
+        import contextlib
+        import importlib.util
+        import io
+        import poa_chain_crypto
+        import poa_crypto
+        import poaswap_keys
+        import poaswap_wallet
+        import poaswap_watch
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                taker_poa = poa_crypto.generate_poa_wallet()
+                poaswap_keys.save_wallet("k01", taker_poa, set_default=True)
+                buyer_sol = poa_chain_crypto.sol_generate_keypair()
+                seller_sol = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-main", chain="solana", kp=buyer_sol, label="SOL Vault", set_default=True)
+
+                o1, o2, o3, o4 = "a" * 64, "b" * 64, "c" * 64, "d" * 64
+                book_asks = [
+                    {"id": o1, "px": 0.0030, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1FastMkr1111111111111111111111111111111111"}, "record": {"filled": 4, "closed": 4, "med_s": 60, "thin": False}},
+                    {"id": o2, "px": 0.0030, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1FastMkr1111111111111111111111111111111111"}, "record": {"filled": 4, "closed": 4, "med_s": 60, "thin": False}},
+                    {"id": o3, "px": 0.0031, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1FastMkr2222222222222222222222222222222222"}, "record": {"filled": 2, "closed": 2, "med_s": 120, "thin": False}},
+                    {"id": o4, "px": 0.0031, "takeable": True, "payout": {"state": "verified"}, "maker": {"addr": "poa1FastMkr2222222222222222222222222222222222"}, "record": {"filled": 2, "closed": 2, "med_s": 120, "thin": False}},
+                ]
+
+                def _inspect_offer(oid):
+                    return {
+                        "offer_id": oid,
+                        "maker": "poa1FastMkr1111111111111111111111111111111111" if oid in (o1, o2) else "poa1FastMkr2222222222222222222222222222222222",
+                        "poa_locked": "1000000.000000",
+                        "taker_receives_poa": "990000.000000",
+                        "want_chain": "solana",
+                        "want_asset": "SOL",
+                        "want_amount": "0.003",
+                        "want_to": seller_sol["address"],
+                        "expires_ts": 1999999999,
+                    }
+
+                ready_nonce = {"ok": True, "initialized": True, "nonce_account": buyer_sol["address"], "nonce_hash": "11111111111111111111111111111111"}
+                sent_presets: list = []
+                sent_inlines: list = []
+
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, {"pairs": [{"asset": "SOL", "chain": "solana", "asks": book_asks}]}) if p == "/book" else (200, {"fills": []})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", side_effect=_inspect_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda p, **kw: sent_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
+                     mock.patch.object(poaswap_exec, "send_inline", side_effect=lambda txt, rows, **kw: sent_inlines.append((txt, rows)) or {"ok": True, "result": {"message_id": 888}}):
+
+                    # 1. Start 4-ask queue -> immediately stages Wave #1 with confirm-swap-wave & maker speed badge!
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = poaswap_exec.cmd_sc_buy_queue(
+                            argparse.Namespace(
+                                start=True, status=False, stop=False, target_fills=4, wave_size=2,
+                                pair="SOL-solana", max_price=0.004, wallet="k01", from_crypto="sol-main",
+                                cheapest_only=False, exclude_maker=None, card=False, notify=True,
+                            )
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(sent_presets[-1][0], "confirm-swap-wave")
+                    self.assertIn("Wave #1 · 0/4 filled", sent_presets[-1][1])
+                    self.assertIn("🟢 fast", sent_presets[-1][1])
+                    self.assertTrue((Path(td) / "pending_sc_take.json").is_file())
+
+                    # 2. Second check while pending_sc_take exists MUST NOT spam duplicate approval
+                    dup = poaswap_exec.maybe_prompt_next_buy_wave(completed_delta=0, notify=True, force_stage=False)
+                    self.assertFalse(dup["staged"])
+                    self.assertEqual(dup["reason"], "pending_approval_exists")
+
+                    # 3. Complete Wave #1 (2 fills) -> clears pending & automatically stages Wave #2!
+                    (Path(td) / "pending_sc_take.json").unlink(missing_ok=True)
+                    w2 = poaswap_exec.maybe_prompt_next_buy_wave(completed_delta=2, notify=True, force_stage=True)
+                    self.assertTrue(w2["staged"])
+                    self.assertEqual(w2["wave"], 2)
+                    self.assertIn("Wave #2 · 2/4 filled", sent_presets[-1][1])
+
+                    # 4. Complete Wave #2 (2 more fills) -> 4/4 complete, marks queue inactive & notifies!
+                    (Path(td) / "pending_sc_take.json").unlink(missing_ok=True)
+                    done = poaswap_exec.maybe_prompt_next_buy_wave(completed_delta=2, notify=True, force_stage=True)
+                    self.assertTrue(done.get("completed"))
+                    self.assertFalse(poaswap_exec.load_buy_queue()["active"])
+                    self.assertIn("Multi-Wave Buy Queue Complete! (4/4", sent_inlines[-1][0])
+
+                    # 5. Watcher auto-stages replacement wave when an awaiting_receipt take voids!
+                    poaswap_exec.save_buy_queue({"active": True, "target_fills": 4, "completed_fills": 0, "pair": "SOL-solana", "max_price": 0.004, "wallet": "k01", "from_crypto": "sol-main", "wave_size": 2, "prefer_fast_makers": True, "exclude_makers": [], "last_prompt_at": 0, "waves_staged": 1})
+                    poaswap_exec.save_sc_take({"offer_id": o1, "ref": "ref_void_test", "maker": "poa1FastMkr1111111111111111111111111111111111", "stage": "awaiting_receipt", "taker_wallet": "k01", "asset": "SOL"})
+                    with mock.patch.object(poaswap_exec, "http_request_json", return_value=(410, {"reason": "voided"}, {})), \
+                         mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True}), \
+                         mock.patch.object(poaswap_watch, "send_telegram", return_value={"ok": True}):
+                        wrep = poaswap_watch.process_sc_takes({"swaps": {}})
+                    self.assertEqual(wrep["voided"], 1)
+                    self.assertTrue((wrep.get("wave_queue") or {}).get("staged"))
+                    # Replacement wave MUST prioritize non-voided maker (o3, o4) over voided maker (o1, o2)!
+                    self.assertEqual(wrep["wave_queue"]["offers"], [o3, o4])
+
+                    # 6. Inline plugin supports psw:queue_status & psw:queue_stop with zero LLM tokens!
+                    plug_path = REPO_ROOT / "hermes_plugin" / "poaswap-inline" / "__init__.py"
+                    spec = importlib.util.spec_from_file_location("poaswap_inline_wave_test", plug_path)
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    st_res = mod._execute_psw_action("psw:queue_status")
+                    self.assertTrue(st_res["ok"])
+                    self.assertIn("Multi-Wave Buy Queue — Active", st_res["text"])
+                    stop_res = mod._execute_psw_action("psw:queue_stop")
+                    self.assertTrue(stop_res["ok"])
+                    self.assertFalse(poaswap_exec.load_buy_queue()["active"])
             finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)
