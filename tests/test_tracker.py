@@ -55,6 +55,7 @@ class TestPoaTracker(unittest.TestCase):
             poa_tracker._atomic_write_0600(
                 poa_tracker.auth_path(sd),
                 {
+                    "base_url": "https://tracker.example.com",
                     "link_token": fake_lnk,
                     "access_token": fake_ses1,
                     "expires_at_ts": 9999999999,

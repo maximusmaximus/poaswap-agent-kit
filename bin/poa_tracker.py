@@ -244,7 +244,7 @@ def exchange_session(link_token: str, *, state_dir: Optional[Path] = None) -> Di
     if code == 401:
         raise TrackerError(
             "LINK_REVOKED_OR_EXPIRED",
-            "Tracker link token was rejected (HTTP 401 — revoked or expired). Stop and ask Max for a new link.",
+            "Tracker link token was rejected (HTTP 401 — revoked or expired). Stop and request a fresh tracker link.",
             http_status=401,
         )
     if code != 200 or not isinstance(resp, dict) or not resp.get("access_token"):
@@ -257,7 +257,7 @@ def exchange_session(link_token: str, *, state_dir: Optional[Path] = None) -> Di
     exp_ts = _parse_iso_ts(resp.get("expires_at")) or (now_s + int(resp.get("expires_in") or 3600))
     doc = {
         "version": 1,
-        "base_url": tracker_base_url(),
+        "base_url": tracker_base_url(state_dir),
         "link_token": link_token,
         "access_token": str(resp["access_token"]),
         "expires_at": resp.get("expires_at"),
