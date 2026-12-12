@@ -382,6 +382,246 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
             self.assertTrue(res3["updated"])
             self.assertIn("GET /new-route", (root / "skills" / "poaswap-trade" / "SKILL.md").read_text(encoding="utf-8"))
 
+    def test_confirm_min_age_blocks_immediate_self_confirm_without_consuming(self) -> None:
+        import poa_confirm
+
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            b = poa_confirm.canonical_binding(op="sc_chains_update", wallet_alias="k02", actor="poa1abc", target="chains-update")
+            minted = poa_confirm.mint_token(b, state_dir=sd, now=2000)
+            tok = minted["confirm_token"]
+
+            ok_fast, code_fast, _ = poa_confirm.verify_and_consume(tok, b, state_dir=sd, now=2003, min_age_s=8)
+            self.assertFalse(ok_fast)
+            self.assertEqual(code_fast, "CONFIRM_TOO_FAST")
+
+            ok_ok, code_ok, _ = poa_confirm.verify_and_consume(tok, b, state_dir=sd, now=2009, min_age_s=8)
+            self.assertTrue(ok_ok)
+            self.assertEqual(code_ok, "OK")
+
+            ok_rep, code_rep, _ = poa_confirm.verify_and_consume(tok, b, state_dir=sd, now=2012, min_age_s=8)
+            self.assertFalse(ok_rep)
+            self.assertEqual(code_rep, "CONFIRM_UNKNOWN")
+
+    def test_sc_chains_update_auto_signs_vault_proof_and_blocks_unverified(self) -> None:
+        import poa_chain_crypto
+        import poa_crypto
+        import poaswap_keys
+        import poaswap_wallet
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                w = poa_crypto.generate_poa_wallet()
+                poaswap_keys.save_wallet("k02", w, set_default=True)
+                sol_kp = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-02", chain="solana", kp=sol_kp)
+
+                seen_bodies = []
+
+                def _fake_submit(sign_fn, **kw):
+                    body, txid = sign_fn(kw["initial_nonce"], kw["initial_ts"], kw["parents"])
+                    seen_bodies.append(body)
+                    return {"ok": True, "http_status": 200, "txid": txid}, body, txid, kw["initial_nonce"]
+
+                buf1 = io.StringIO()
+                with mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(5, 1797019000, ["1" * 64])), \
+                     mock.patch.object(poaswap_exec, "sign_and_submit_with_nonce_heal", side_effect=_fake_submit), \
+                     contextlib.redirect_stdout(buf1):
+                    rc1 = poaswap_exec.cmd_sc_chains_update(
+                        argparse.Namespace(
+                            wallet="k02",
+                            crypto_wallet="sol-02",
+                            chain=None,
+                            chains_json=None,
+                            proofs_json=None,
+                            allow_unverified=False,
+                            nonce=None,
+                            dry_run=True,
+                            confirm=None,
+                            notify=False,
+                        )
+                    )
+                self.assertEqual(rc1, 0)
+                out1 = json.loads(buf1.getvalue())
+                self.assertTrue(out1["ok"])
+                self.assertEqual(out1["verified_proofs"], ["solana"])
+                self.assertEqual(out1["chains"]["solana"], sol_kp["address"])
+                self.assertTrue(seen_bodies[-1].get("proofs", {}).get("solana"))
+
+                buf2 = io.StringIO()
+                with mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(5, 1797019000, ["1" * 64])), \
+                     mock.patch.object(poaswap_exec, "sign_and_submit_with_nonce_heal", side_effect=_fake_submit), \
+                     contextlib.redirect_stdout(buf2):
+                    rc2 = poaswap_exec.cmd_sc_chains_update(
+                        argparse.Namespace(
+                            wallet="k02",
+                            crypto_wallet=None,
+                            chain=None,
+                            chains_json=json.dumps({"solana": sol_kp["address"]}),
+                            proofs_json=None,
+                            allow_unverified=False,
+                            nonce=None,
+                            dry_run=True,
+                            confirm=None,
+                            notify=False,
+                        )
+                    )
+                self.assertEqual(rc2, 0)
+                out2 = json.loads(buf2.getvalue())
+                self.assertEqual(out2["auto_signed_proofs"], ["solana:sol-02"])
+
+                buf3 = io.StringIO()
+                with contextlib.redirect_stdout(buf3):
+                    rc3 = poaswap_exec.cmd_sc_chains_update(
+                        argparse.Namespace(
+                            wallet="k02",
+                            crypto_wallet=None,
+                            chain=None,
+                            chains_json='{"solana":"11111111111111111111111111111111"}',
+                            proofs_json=None,
+                            allow_unverified=False,
+                            nonce=None,
+                            dry_run=True,
+                            confirm=None,
+                            notify=False,
+                        )
+                    )
+                self.assertEqual(rc3, 2)
+                out3 = json.loads(buf3.getvalue())
+                self.assertEqual(out3["code"], "PROOFS_REQUIRED")
+                self.assertIsNone(out3["confirm_token"])
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_sc_offer_create_auto_resolves_verified_address_and_rejects_mismatch_or_unverified(self) -> None:
+        import poa_chain_crypto
+        import poa_crypto
+        import poaswap_keys
+        import poaswap_wallet
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                w2 = poa_crypto.generate_poa_wallet()
+                poaswap_keys.save_wallet("k02", w2, set_default=True)
+                sol1 = poa_chain_crypto.sol_generate_keypair()
+                sol2 = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-01", chain="solana", kp=sol1)
+                poaswap_wallet.save_crypto_wallet(alias="sol-02", chain="solana", kp=sol2)
+
+                buf_mis = io.StringIO()
+                with mock.patch.object(
+                    poaswap_exec,
+                    "resolve_verified_payout_address",
+                    return_value={"ok": True, "chain_key": "solana", "addr": sol2["address"], "verified": True, "source": "minepoa"},
+                ), contextlib.redirect_stdout(buf_mis):
+                    rc_mis = poaswap_exec.cmd_sc_offer_create(
+                        argparse.Namespace(
+                            wallet="k02", amount="1000", chain="solana", asset="SOL", want_amount="0.0000028",
+                            to=sol1["address"], ttl=86400, memo="", nonce=None, dry_run=True, confirm=None, notify=False,
+                        )
+                    )
+                self.assertEqual(rc_mis, 2)
+                out_mis = json.loads(buf_mis.getvalue())
+                self.assertEqual(out_mis["code"], "PAYOUT_ADDRESS_MISMATCH")
+                self.assertEqual(out_mis["verified_crypto_wallet"], "sol-02")
+
+                buf_unv = io.StringIO()
+                with mock.patch.object(
+                    poaswap_exec,
+                    "resolve_verified_payout_address",
+                    return_value={"ok": True, "chain_key": "solana", "addr": sol1["address"], "verified": False, "source": "minepoa"},
+                ), contextlib.redirect_stdout(buf_unv):
+                    rc_unv = poaswap_exec.cmd_sc_offer_create(
+                        argparse.Namespace(
+                            wallet="k02", amount="1000", chain="solana", asset="SOL", want_amount="0.0000028",
+                            to=None, ttl=86400, memo="", nonce=None, dry_run=True, confirm=None, notify=False,
+                        )
+                    )
+                self.assertEqual(rc_unv, 2)
+                self.assertEqual(json.loads(buf_unv.getvalue())["code"], "CHAINS_NOT_VERIFIED")
+
+                def _fake_submit(sign_fn, **kw):
+                    body, txid = sign_fn(kw["initial_nonce"], kw["initial_ts"], kw["parents"])
+                    return {"ok": True, "http_status": 200, "txid": txid}, body, txid, kw["initial_nonce"]
+
+                buf_ok = io.StringIO()
+                with mock.patch.object(
+                    poaswap_exec,
+                    "resolve_verified_payout_address",
+                    return_value={"ok": True, "chain_key": "solana", "addr": sol2["address"], "verified": True, "source": "minepoa"},
+                ), mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                   mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(5, 1797019000, ["1" * 64])), \
+                   mock.patch.object(poaswap_exec, "sign_and_submit_with_nonce_heal", side_effect=_fake_submit), \
+                   contextlib.redirect_stdout(buf_ok):
+                    rc_ok = poaswap_exec.cmd_sc_offer_create(
+                        argparse.Namespace(
+                            wallet="k02", amount="1000", chain="solana", asset="SOL", want_amount="0.0000028",
+                            to=None, ttl=86400, memo="", nonce=None, dry_run=True, confirm=None, notify=False,
+                        )
+                    )
+                self.assertEqual(rc_ok, 0)
+                out_ok = json.loads(buf_ok.getvalue())
+                self.assertTrue(out_ok["ok"])
+                self.assertEqual(out_ok["want"]["to"], sol2["address"])
+                self.assertTrue(str(out_ok["confirm_token"]).startswith("psw1_"))
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_cli_chains_and_tx_receipt_cards(self) -> None:
+        import poa_chain_crypto
+        import poa_crypto
+        import poaswap_keys
+        import poaswap_wallet
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                w1 = poa_crypto.generate_poa_wallet()
+                w2 = poa_crypto.generate_poa_wallet()
+                poaswap_keys.save_wallet("k01", w1, set_default=True)
+                poaswap_keys.save_wallet("k02", w2)
+                s1 = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-01", chain="solana", kp=s1)
+
+                fake_chains = {
+                    w1["address"]: {"solana": {"addr": s1["address"], "verified": True}},
+                    w2["address"]: {"solana": {"addr": s1["address"], "verified": False}},
+                }
+                buf_ch = io.StringIO()
+                with mock.patch.object(poaswap_cli, "http_request_json", return_value=(200, fake_chains, {})), \
+                     contextlib.redirect_stdout(buf_ch):
+                    rc_ch = poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="chains", wallet=None, card=True))
+                self.assertEqual(rc_ch, 0)
+                self.assertIn("1/2 SOL verified", buf_ch.getvalue())
+                self.assertIn("UNVERIFIED", buf_ch.getvalue())
+
+                buf_rx = io.StringIO()
+                with mock.patch.object(
+                    poaswap_cli,
+                    "http_request_json",
+                    return_value=(200, {"status": "included", "height": 2423, "final": 1, "atts": 8}, {}),
+                ), contextlib.redirect_stdout(buf_rx):
+                    rc_rx = poaswap_cli.cmd_v1_extras(argparse.Namespace(cmd="tx-receipt", txid="7" * 64, card=True))
+                self.assertEqual(rc_rx, 0)
+                self.assertIn("Height: 2423", buf_rx.getvalue())
+                self.assertIn("final=1", buf_rx.getvalue())
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()

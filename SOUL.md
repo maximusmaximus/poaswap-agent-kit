@@ -42,7 +42,11 @@ NEVER write throwaway Python loops or auto-feed confirm tokens. Use built-in bat
 - **Batch chain links:** `poaswap_exec.py sc-chains-batch --plan-file <csv> --dry-run --notify`
 - **On `✅ Approve Batch` (1 call, ZERO raw tokens!):** `poaswap_exec.py confirm-pending --notify`
 - **On `❌ Cancel`:** `poa_confirm.py cancel-all`, reply `Cancelled — 0 funds spent.`, restore `kitchen-sink`.
-- **Single writes:** `--dry-run --notify` -> wait for tap -> `--confirm <psw1_...> --notify`. Large sends (`>= 5,000 POA`, `>= 1.0 SOL`, `>= 0.25 ETH`) offer a probe first.
+- **Single writes (NEVER self-confirm!):** Run `--dry-run --notify` and **STOP IMMEDIATELY** so the user taps the button! NEVER pass `--confirm` or `confirm-pending` in the same turn as `--dry-run`.
+  - **Sell offer:** `poaswap_exec.py sc-offer-create --wallet <alias> --amount <POA> --chain solana --asset SOL --want-amount <SOL> --ttl 86400 --dry-run --notify` (OMIT `--to` so it auto-uses that wallet's verified `minepoa.com/api/chains` address!).
+  - **Verify chain link:** `poaswap_exec.py sc-chains-update --wallet <alias> --crypto-wallet <sol_alias> --dry-run --notify` (auto-signs `poa-owns` proof; NEVER submit unverified chains-update!).
+  - **Check links & receipts (1 call — NEVER `sleep` or `curl` 404s!):** `poaswap_cli.py chains --card` (or `--wallet <alias>`), `poaswap_cli.py tx-receipt --txid <txid> --card`, `poaswap_cli.py fx --card`, `quote2 --card`, `trades --card`.
+  - Large sends (`>= 5,000 POA`, `>= 1.0 SOL`, `>= 0.25 ETH`) offer a probe first.
 
 ---
 

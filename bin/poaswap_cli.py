@@ -1082,8 +1082,8 @@ def cmd_v1_extras(args: argparse.Namespace) -> int:
             lines = [f"📈 Recent Real POA Trades ({len(rows[:args.limit])})"]
             for t in rows[: min(8, args.limit)]:
                 if isinstance(t, dict):
-                    poa_s = format_poa_compact(t.get("poa") or t.get("amount"))
-                    px = t.get("px") or t.get("price") or "?"
+                    poa_s = format_poa_compact(t.get("poa") or t.get("poa_amount") or t.get("amount"))
+                    px = t.get("px") or t.get("price_per_1m") or t.get("price") or "?"
                     sf = " [self]" if t.get("self_fill") else ""
                     lines.append(f"• {poa_s} POA @ {px}{sf}")
             if len(lines) == 1:
@@ -1091,6 +1091,86 @@ def cmd_v1_extras(args: argparse.Namespace) -> int:
             print("\n".join(lines))
             return 0
         print(json.dumps({"ok": code == 200, "trades": data}, indent=2))
+        return 0 if code == 200 else 2
+    if cmd == "chains":
+        idx = _load_index()
+        try:
+            from poaswap_wallet import load_crypto_index
+            cidx = load_crypto_index()
+            sol_alias = {str(m.get("address") or ""): str(a) for a, m in (cidx.get("wallets") or {}).items() if m.get("chain") == "solana"}
+            evm_alias = {str(m.get("address") or "").lower(): str(a) for a, m in (cidx.get("wallets") or {}).items() if m.get("chain") in ("evm", "ethereum", "base")}
+        except Exception:
+            sol_alias, evm_alias = {}, {}
+        code, cmap, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/chains", timeout=15.0)
+        if code != 200 or not isinstance(cmap, dict):
+            print(json.dumps({"ok": False, "http_status": code, "error": "minepoa /api/chains unavailable"}, indent=2))
+            return 2
+        w_filter = (getattr(args, "wallet", None) or "").strip()
+        rows_ch: List[Dict[str, Any]] = []
+        for alias, meta in sorted((idx.get("wallets") or {}).items()):
+            if w_filter and alias.lower() != w_filter.lower():
+                continue
+            addr = str(meta.get("address") or "")
+            rec = cmap.get(addr) if isinstance(cmap.get(addr), dict) else {}
+            sol = rec.get("solana") if isinstance(rec.get("solana"), dict) else None
+            eth = rec.get("ethereum") if isinstance(rec.get("ethereum"), dict) else None
+            rows_ch.append({
+                "wallet": alias,
+                "address": addr,
+                "solana": {
+                    "addr": sol.get("addr"),
+                    "crypto_wallet": sol_alias.get(str(sol.get("addr") or "")),
+                    "verified": bool(sol.get("verified") is True),
+                } if sol else None,
+                "ethereum": {
+                    "addr": eth.get("addr"),
+                    "crypto_wallet": evm_alias.get(str(eth.get("addr") or "").lower()),
+                    "verified": bool(eth.get("verified") is True),
+                } if eth else None,
+            })
+        if args.card:
+            v_sol = sum(1 for r in rows_ch if r["solana"] and r["solana"]["verified"])
+            u_sol = [r for r in rows_ch if r["solana"] and not r["solana"]["verified"]]
+            m_sol = [r for r in rows_ch if not r["solana"]]
+            lines = [f"🔗 Verified Payout Chains ({v_sol}/{len(rows_ch)} SOL verified)"]
+            if len(rows_ch) <= 6:
+                for r in rows_ch:
+                    s = r["solana"]
+                    if not s:
+                        lines.append(f"• {r['wallet']}: not linked")
+                    else:
+                        tag = "✓" if s["verified"] else "⚠️ UNVERIFIED"
+                        cw = f" ({s['crypto_wallet']})" if s.get("crypto_wallet") else ""
+                        lines.append(f"• {r['wallet']} -> {short_id(s['addr'], 6, 4)}{cw} [{tag}]")
+            else:
+                if u_sol:
+                    lines.append("• ⚠️ Unverified SOL: " + ", ".join(f"{r['wallet']} ({r['solana'].get('crypto_wallet') or short_id(r['solana']['addr'], 6, 4)})" for r in u_sol[:8]))
+                if m_sol:
+                    lines.append("• Missing SOL link: " + ", ".join(r["wallet"] for r in m_sol[:8]))
+                if not u_sol and not m_sol:
+                    lines.append("• All vaulted wallets have verified on-ledger SOL payout links.")
+            print("\n".join(lines))
+            return 0
+        print(json.dumps({"ok": True, "count": len(rows_ch), "verified_sol": sum(1 for r in rows_ch if r["solana"] and r["solana"]["verified"]), "wallets": rows_ch}, indent=2))
+        return 0
+    if cmd == "tx-receipt":
+        tid = str(args.txid or "").strip().lower()
+        if not tid:
+            raise ValueError("--txid is required.")
+        code, data, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/receipt/{tid}", timeout=15.0)
+        if args.card and code == 200 and isinstance(data, dict):
+            parts = [f"Status: {data.get('status') or '?'}"]
+            if data.get("height") is not None:
+                parts.append(f"Height: {data.get('height')}")
+            if data.get("final") is not None:
+                parts.append(f"final={data.get('final')}")
+            if data.get("atts") is not None:
+                parts.append(f"atts={data.get('atts')}")
+            if data.get("ts") is not None:
+                parts.append(f"ts: {data.get('ts')}")
+            print(f"🧾 Tx Receipt {short_id(tid, 8, 6)}\n• " + " · ".join(parts))
+            return 0
+        print(json.dumps({"ok": code == 200, "http_status": code, "txid": tid, "receipt": data}, indent=2))
         return 0 if code == 200 else 2
     if cmd == "limits":
         code, data = rest_get("/limits")
@@ -1386,17 +1466,25 @@ def main() -> int:
     p_q2 = sub.add_parser("quote2", help="Best-execution whole-offer buy quote (GET /quote2)")
     p_q2.add_argument("--pair", default="SOL-solana")
     p_q2.add_argument("--side", default=None)
-    p_q2.add_argument("--poa", default=None, help="Target POA amount to receive after 1% fee")
-    p_q2.add_argument("--sol", default=None, help="Target SOL budget")
-    p_q2.add_argument("--usd", default=None, help="Target USD budget")
-    p_q2.add_argument("--pick", default=None, help="Optional e.g. best_offer")
-    p_q2.add_argument("--taker", default=None, help="Optional taker poa1 address")
+    p_q2.add_argument("--poa", default=None)
+    p_q2.add_argument("--sol", default=None)
+    p_q2.add_argument("--usd", default=None)
+    p_q2.add_argument("--pick", default=None)
+    p_q2.add_argument("--taker", default=None)
     p_q2.add_argument("--card", action="store_true")
 
     p_trd = sub.add_parser("trades", help="Latest qualifying real POA trades (GET /trades/recent)")
     p_trd.add_argument("--pair", default=None)
     p_trd.add_argument("--limit", type=int, default=10)
     p_trd.add_argument("--card", action="store_true")
+
+    p_ch = sub.add_parser("chains", help="Authoritative live minepoa.com/api/chains verified payout links across vaulted wallets")
+    p_ch.add_argument("--wallet", default=None, help="Optional wallet alias filter (e.g. k02)")
+    p_ch.add_argument("--card", action="store_true")
+
+    p_txr = sub.add_parser("tx-receipt", help="Check a live minepoa.com/api/receipt/<txid> receipt directly")
+    p_txr.add_argument("--txid", required=True)
+    p_txr.add_argument("--card", action="store_true")
 
     sub.add_parser("limits", help="Live POASwap API rate limits and per-route token costs")
 
@@ -1461,6 +1549,8 @@ def main() -> int:
         "fx": cmd_v1_extras,
         "quote2": cmd_v1_extras,
         "trades": cmd_v1_extras,
+        "chains": cmd_v1_extras,
+        "tx-receipt": cmd_v1_extras,
         "limits": cmd_v1_extras,
         "self-custody-take": cmd_v1_extras,
         "reserve-take": cmd_v1_extras,

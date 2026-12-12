@@ -561,7 +561,68 @@ def _sign_vault_ownership_proof(crypto_alias: str, poa_address: str, *, chain_hi
     return "ethereum", str(doc["address"]), sig
 
 
+def _minepoa_chain_key(chain: str) -> str:
+    c = (chain or "").strip().lower()
+    return "ethereum" if c in ("base", "evm", "eth", "ethereum") else c
+
+
+def resolve_verified_payout_address(poa_address: str, chain: str) -> Dict[str, Any]:
+    """
+    Query authoritative `minepoa.com/api/chains` (fallback `poaswap.io/api/v1/payout-check`) for
+    a PoA wallet's on-ledger payout address and `verified` boolean.
+    """
+    ckey = _minepoa_chain_key(chain)
+    c_m, data_m, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/chains", timeout=15.0)
+    if c_m == 200 and isinstance(data_m, dict):
+        rec = data_m.get(poa_address)
+        entry = rec.get(ckey) if isinstance(rec, dict) else None
+        if isinstance(entry, dict):
+            return {
+                "ok": True,
+                "source": "minepoa_chains",
+                "chain_key": ckey,
+                "addr": str(entry.get("addr") or "").strip() or None,
+                "verified": bool(entry.get("verified") is True),
+            }
+        return {"ok": True, "source": "minepoa_chains", "chain_key": ckey, "addr": None, "verified": False}
+
+    c_pc, pc = rest_get("/payout-check", {"agent": poa_address, "chain": chain})
+    if c_pc == 200 and isinstance(pc, dict):
+        return {
+            "ok": True,
+            "source": "poaswap_payout_check",
+            "chain_key": ckey,
+            "addr": str(pc.get("address") or "").strip() or None,
+            "verified": str(pc.get("state") or "").lower() == "verified",
+        }
+    return {"ok": False, "source": "unavailable", "chain_key": ckey, "addr": None, "verified": False}
+
+
+def _find_vault_crypto_alias_by_addr(address: str, chain_key: str) -> Optional[str]:
+    """Return vaulted crypto wallet alias matching `address`, if owned locally by POASWAP-AGENT."""
+    try:
+        from poaswap_wallet import load_crypto_index
+
+        cidx = load_crypto_index()
+        want = (address or "").strip()
+        want_low = want.lower()
+        for c_alias, meta in (cidx.get("wallets") or {}).items():
+            if not isinstance(meta, dict):
+                continue
+            m_chain = str(meta.get("chain") or "").lower()
+            m_addr = str(meta.get("address") or "").strip()
+            if chain_key == "solana" and m_chain == "solana" and m_addr == want:
+                return str(c_alias)
+            if chain_key in ("ethereum", "evm", "base") and m_chain in ("evm", "ethereum", "base") and m_addr.lower() == want_low:
+                return str(c_alias)
+    except Exception:
+        pass
+    return None
+
+
 def cmd_sc_offer_create(args: argparse.Namespace) -> int:
+    from poaswap_wallet import resolve_crypto_recipient
+
     alias, wallet = load_wallet(args.wallet)
     amt_micros = parse_poa_to_micros(args.amount, allow_zero=False)
     amt_norm = format_micros_to_poa(amt_micros)
@@ -572,8 +633,64 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
     memo = str(args.memo or "")
     nonce_override = getattr(args, "nonce", None)
 
-    c_pc, pc = rest_get("/payout-check", {"agent": wallet["address"], "chain": chain})
-    pay_to = (args.to or (pc.get("address") if c_pc == 200 and isinstance(pc, dict) else "") or "").strip()
+    vinfo = resolve_verified_payout_address(wallet["address"], chain)
+    if args.to:
+        c_kind = "solana" if chain == "solana" else "evm"
+        pay_to, _ = resolve_crypto_recipient(str(args.to).strip(), chain=c_kind)
+    else:
+        pay_to = str(vinfo.get("addr") or "").strip() if vinfo.get("verified") else ""
+
+    if vinfo.get("ok"):
+        cur_addr = vinfo.get("addr")
+        cur_ver = bool(vinfo.get("verified"))
+        if not cur_ver or not cur_addr:
+            cur_note = f"{short_id(cur_addr, 8, 5)} (verified=false)" if cur_addr else "none"
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": "CHAINS_NOT_VERIFIED",
+                        "wallet": alias,
+                        "address": wallet["address"],
+                        "chain": chain,
+                        "current_link": cur_addr,
+                        "verified": False,
+                        "error": (
+                            f"Wallet '{alias}' has no verified {chain} payout link on minepoa.com/api/chains "
+                            f"(current: {cur_note}). Run `sc-chains-update --wallet {alias} --crypto-wallet <alias> --dry-run --notify` first."
+                        ),
+                        "confirm_token": None,
+                    },
+                    indent=2,
+                )
+            )
+            return 2
+        cmp_eq = (pay_to == cur_addr) if chain == "solana" else (pay_to.lower() == cur_addr.lower())
+        if pay_to and not cmp_eq:
+            v_alias = _find_vault_crypto_alias_by_addr(cur_addr, vinfo["chain_key"])
+            a_hint = f" ({v_alias})" if v_alias else ""
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": "PAYOUT_ADDRESS_MISMATCH",
+                        "wallet": alias,
+                        "address": wallet["address"],
+                        "chain": chain,
+                        "verified_address": cur_addr,
+                        "verified_crypto_wallet": v_alias,
+                        "requested_to": pay_to,
+                        "error": (
+                            f"Wallet '{alias}' is ALREADY verified for {cur_addr}{a_hint}, NOT {pay_to}. "
+                            f"Omit --to to use its verified address automatically."
+                        ),
+                        "confirm_token": None,
+                    },
+                    indent=2,
+                )
+            )
+            return 2
+
     if not pay_to:
         raise ValueError("Missing --to verified external payout address.")
 
@@ -730,13 +847,71 @@ def _normalize_chains_proofs(proofs: Any) -> Optional[Dict[str, str]]:
 
 def cmd_sc_chains_update(args: argparse.Namespace) -> int:
     alias, wallet = load_wallet(args.wallet)
-    chains = json.loads(args.chains_json)
-    proofs = _normalize_chains_proofs(json.loads(args.proofs_json) if args.proofs_json else None)
+    crypto_wallet = getattr(args, "crypto_wallet", None)
+    allow_unverified = bool(getattr(args, "allow_unverified", False))
+    chains: Dict[str, str] = {}
+    proofs: Dict[str, str] = {}
+    if getattr(args, "chains_json", None):
+        raw_ch = json.loads(args.chains_json)
+        if not isinstance(raw_ch, dict) or not raw_ch:
+            raise ValueError("--chains-json must decode to a non-empty JSON object.")
+        chains.update({str(k).strip().lower(): str(v).strip() for k, v in raw_ch.items()})
+    if getattr(args, "proofs_json", None):
+        norm_p = _normalize_chains_proofs(json.loads(args.proofs_json))
+        if norm_p:
+            proofs.update(norm_p)
+    if crypto_wallet:
+        ch_hint = getattr(args, "chain", None)
+        pkey, ext_addr, sig = _sign_vault_ownership_proof(str(crypto_wallet).strip(), wallet["address"], chain_hint=ch_hint)
+        chains[pkey] = ext_addr
+        proofs[pkey] = sig
+    if not chains:
+        raise ValueError("Provide --crypto-wallet <alias> or --chains-json '{\"solana\":\"...\"}'.")
+
+    # Auto-sign poa-owns:<poa1> proofs for any address present in our exclusive crypto-wallet vault
+    auto_signed: List[str] = []
+    for ck, caddr in list(chains.items()):
+        if proofs.get(ck):
+            continue
+        matched_alias = _find_vault_crypto_alias_by_addr(caddr, ck)
+        if matched_alias:
+            pkey, _, sig = _sign_vault_ownership_proof(matched_alias, wallet["address"], chain_hint="solana" if ck == "solana" else "evm")
+            proofs[pkey] = sig
+            auto_signed.append(f"{ck}:{matched_alias}")
+
+    missing_proofs = [ck for ck in chains.keys() if not proofs.get(ck)]
+    if missing_proofs and not allow_unverified:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": "PROOFS_REQUIRED",
+                    "wallet": alias,
+                    "chains": chains,
+                    "missing_proofs": missing_proofs,
+                    "error": (
+                        f"Refused unverified chains-update for {', '.join(missing_proofs)} (no poa-owns proof). "
+                        f"Pass --crypto-wallet <alias> (e.g. sol-02), provide --proofs-json, or pass --allow-unverified."
+                    ),
+                    "confirm_token": None,
+                },
+                indent=2,
+            )
+        )
+        return 2
+
+    proofs_final: Optional[Dict[str, str]] = proofs or None
     nonce_override = getattr(args, "nonce", None)
-    binding = canonical_binding(op="sc_chains_update", wallet_alias=alias, actor=wallet["address"], target="chains-update", params={"chains": chains})
+    binding = canonical_binding(
+        op="sc_chains_update",
+        wallet_alias=alias,
+        actor=wallet["address"],
+        target="chains-update",
+        params={"chains": chains, "verified_chains": sorted(proofs.keys())},
+    )
 
     def _build(n: int, t: int, ps: List[str]) -> Tuple[Dict[str, Any], str]:
-        return sign_chains_update_tx(wallet["privkey"], chains=chains, proofs=proofs, nonce=n, ts=t, parents=ps)
+        return sign_chains_update_tx(wallet["privkey"], chains=chains, proofs=proofs_final, nonce=n, ts=t, parents=ps)
 
     if args.dry_run or not args.confirm:
         nonce, ts, parents = resolve_tx_params(wallet["address"])
@@ -751,7 +926,7 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
             parents=parents,
             dry_endpoint=True,
         )
-        tok = mint_token(binding, summary=f"Update chains map for {alias}") if dry_check["ok"] else None
+        tok = mint_token(binding, summary=f"Update verified chains map for {alias}") if dry_check["ok"] else None
         out: Dict[str, Any] = {
             "ok": dry_check["ok"],
             "dry_run": True,
@@ -759,13 +934,17 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
             "nonce_used": used_nonce,
             "ledger_dry_check": dry_check,
             "chains": chains,
+            "verified_proofs": sorted(proofs.keys()),
+            "auto_signed_proofs": auto_signed,
             "confirm_token": tok["confirm_token"] if tok else None,
         }
         if dry_check.get("nonce_healed_from") is not None:
             out["nonce_healed_from"] = dry_check["nonce_healed_from"]
         print(json.dumps(out, indent=2))
         if args.notify and dry_check["ok"]:
-            send_preset("confirm-key", text=f"🔗 Update Verified Chains Map ({alias})\n• Replaces full chains map: {', '.join(chains.keys())}")
+            desc = ", ".join(f"{k}={short_id(v, 6, 4)}" for k, v in chains.items())
+            p_note = f"✓ poa-owns proof ({', '.join(sorted(proofs.keys()))})" if proofs else "⚠️ UNVERIFIED"
+            send_preset("confirm-key", text=f"🔗 Update Verified Chains Map ({alias})\n• Chains: {desc}\n• Ownership Proof: {p_note}")
         return 0 if dry_check["ok"] else 2
     ok, code, msg = verify_and_consume(args.confirm, binding)
     if not ok:
@@ -1971,10 +2150,13 @@ def main() -> int:
     p_scx.add_argument("--confirm", default=None)
     p_scx.add_argument("--notify", action="store_true")
 
-    p_scc = sub.add_parser("sc-chains-update", help="Self-custody chains-update tx (full map replacement)")
+    p_scc = sub.add_parser("sc-chains-update", help="Self-custody verified chains-update tx (auto-signs poa-owns proofs for vaulted wallets)")
     p_scc.add_argument("--wallet", default=None)
-    p_scc.add_argument("--chains-json", required=True)
+    p_scc.add_argument("--crypto-wallet", default=None, help="Vaulted Solana/EVM wallet alias to link & auto-sign poa-owns proof (e.g. sol-02)")
+    p_scc.add_argument("--chain", default=None, help="Optional chain hint with --crypto-wallet (solana or evm)")
+    p_scc.add_argument("--chains-json", default=None)
     p_scc.add_argument("--proofs-json", default=None)
+    p_scc.add_argument("--allow-unverified", action="store_true", help="Explicitly allow chains-update without poa-owns ownership proof (breaks swap offers)")
     p_scc.add_argument("--nonce", type=int, default=None, help="Optional explicit sender nonce override")
     p_scc.add_argument("--dry-run", action="store_true")
     p_scc.add_argument("--confirm", default=None)

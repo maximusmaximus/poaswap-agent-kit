@@ -161,6 +161,34 @@ def mint_token(
     }
 
 
+def _resolve_min_age_s(state_dir: Optional[Path] = None, explicit: Optional[int] = None) -> int:
+    if explicit is not None:
+        return max(0, int(explicit))
+    env_val = os.environ.get("POA_CONFIRM_MIN_AGE_S")
+    if env_val is not None and env_val.strip() != "":
+        try:
+            return max(0, int(env_val.strip()))
+        except ValueError:
+            return 0
+    # When running against the default live ~/.poaswap state dir (not temp test dirs),
+    # fall back to the Hermes profile .env so subprocess env filtering cannot bypass the guard.
+    poaswap_home = os.environ.get("POASWAP_HOME")
+    default_home = Path.home() / ".poaswap"
+    is_live_default = (state_dir is None) and (not poaswap_home or Path(poaswap_home).expanduser().resolve() == default_home.resolve())
+    if is_live_default:
+        prof = os.environ.get("POA_PROFILE_NAME", "poaswap").strip() or "poaswap"
+        env_path = Path.home() / ".hermes" / "profiles" / prof / ".env"
+        if env_path.is_file():
+            try:
+                for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    s = line.strip()
+                    if s.startswith("POA_CONFIRM_MIN_AGE_S="):
+                        return max(0, int(s.split("=", 1)[1].strip().strip('"').strip("'")))
+            except Exception:
+                pass
+    return 0
+
+
 def verify_and_consume(
     token: Optional[str],
     expected_binding: Dict[str, Any],
@@ -168,6 +196,7 @@ def verify_and_consume(
     state_dir: Optional[Path] = None,
     now: Optional[int] = None,
     consume: bool = True,
+    min_age_s: Optional[int] = None,
 ) -> Tuple[bool, str, str]:
     if not token:
         return False, "CONFIRM_MISSING", "Missing --confirm token. Run --dry-run first and get user button approval."
@@ -186,6 +215,16 @@ def verify_and_consume(
         del store["tokens"][tok]
         _save_store(store, state_dir)
         return False, "CONFIRM_EXPIRED", "Confirm token expired. Re-run --dry-run for a fresh quote and button approval."
+
+    eff_min_age = _resolve_min_age_s(state_dir=state_dir, explicit=min_age_s)
+    if eff_min_age > 0:
+        age_s = now_ts - int(rec.get("created_at") or 0)
+        if age_s < eff_min_age:
+            return (
+                False,
+                "CONFIRM_TOO_FAST",
+                f"Refused immediate self-confirmation ({age_s}s < {eff_min_age}s). STOP and wait for the user to tap the Telegram approval button.",
+            )
 
     secret = _ensure_secret(state_dir)
     stored_binding = rec.get("binding", {})

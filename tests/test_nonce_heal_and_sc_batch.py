@@ -55,7 +55,7 @@ class TestNonceHelpersAndHints(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
             jdir = poaswap_keys.tx_journal_dir(sd)
-            addr = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+            addr = "poa1TestWalletAddress111111111111111111111111111"
             now = 1_800_000_000
             # Old confirmed nonce 10 always counts
             (jdir / "c.json").write_text(
@@ -78,7 +78,7 @@ class TestNonceHelpersAndHints(unittest.TestCase):
     def test_nonce_hint_cache_monotonic_replace_and_expiry(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
-            addr = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+            addr = "poa1TestWalletAddress111111111111111111111111111"
             now = 1_800_000_000
             poa_tx_guard.record_nonce_hint(addr, 65, state_dir=sd, now=now)
             self.assertEqual(poa_tx_guard.get_nonce_hint(addr, state_dir=sd, now=now + 60), 65)
@@ -110,7 +110,7 @@ class TestResolveAndNonceHeal(unittest.TestCase):
     def test_resolve_tx_params_reads_receipt_when_explorer_omits_nonces(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
-            addr = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+            addr = "poa1TestWalletAddress111111111111111111111111111"
             explorer_payload = {
                 "address": addr,
                 "balance": "400.005000",
@@ -130,7 +130,7 @@ class TestResolveAndNonceHeal(unittest.TestCase):
     def test_submit_dry_retries_timeout_and_honors_long_retry_after(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
-            body = {"from": "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ", "nonce": 66, "type": "chains-update"}
+            body = {"from": "poa1TestWalletAddress111111111111111111111111111", "nonce": 66, "type": "chains-update"}
             with mock.patch.object(
                 poaswap_keys,
                 "http_request_json",
@@ -156,7 +156,7 @@ class TestResolveAndNonceHeal(unittest.TestCase):
     def test_submit_live_never_retries_on_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
-            body = {"from": "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ", "nonce": 66, "type": "transfer"}
+            body = {"from": "poa1TestWalletAddress111111111111111111111111111", "nonce": 66, "type": "transfer"}
             with mock.patch.object(poaswap_keys, "http_request_json", return_value=(0, {"error": "Read timed out"}, {})) as m_post:
                 res = poaswap_keys.submit_ledger_tx(body, PID_A, wallet_alias="k01", dry_endpoint=False, state_dir=sd)
             self.assertFalse(res["ok"])
@@ -167,7 +167,7 @@ class TestResolveAndNonceHeal(unittest.TestCase):
     def test_sign_and_submit_heals_bad_nonce_and_caches_hint(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
-            addr = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+            addr = "poa1TestWalletAddress111111111111111111111111111"
             seen_pairs = []
 
             def sign_fn(n, t, ps):
@@ -201,7 +201,7 @@ class TestResolveAndNonceHeal(unittest.TestCase):
     def test_live_heal_blocks_step_down_when_recent_local_nonce_exists(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sd = Path(td)
-            addr = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+            addr = "poa1TestWalletAddress111111111111111111111111111"
             jdir = poaswap_keys.tx_journal_dir(sd)
             (jdir / "inflight.json").write_text(
                 json.dumps({"state": "BROADCAST_UNKNOWN", "created_at": int(time.time()) - 10, "body": {"from": addr, "nonce": 64}})

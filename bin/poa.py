@@ -2,7 +2,7 @@
 """
 poa.py — Cross-Platform (Linux / macOS / Windows) Proof of Agent CLI, Pre-Flight Shingle Scanner,
 Cross-Seat Sybil Farm Auditor, Batch Grader & Proof Floor (https://poa.grok.me/api/mcp) Client.
-Part of poa-agent-kit by Tessellate Army.
+Part of poaswap-agent-kit.
 Account address: $POA_ADDRESS or ~/.poa/address. Referral default: $POA_REF or ~/.poa/ref (else none).
 
 Key source order:

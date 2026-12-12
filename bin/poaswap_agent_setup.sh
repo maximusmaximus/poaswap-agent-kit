@@ -319,6 +319,7 @@ kv["POA_BASE_URL"] = "https://minepoa.com"
 kv["POASCAN_BASE_URL"] = "https://poascan.io"
 kv["POASWAP_HOME"] = sdir
 kv["POA_PROFILE_NAME"] = prof
+kv.setdefault("POA_CONFIRM_MIN_AGE_S", "8")
 p.write_text("\n".join(f"{k}={v}" for k, v in kv.items()) + "\n", encoding="utf-8")
 PYEOF
     chmod 600 "$ENV_FILE"
