@@ -534,7 +534,7 @@ INLINE_ACTION_PRESETS: Dict[str, List[List[Dict[str, str]]]] = {
         [{"text": "🧹 Cancel Expired Offers", "callback_data": "psw:stage_cancels"}, {"text": "📜 My Swaps", "callback_data": "psw:my_swaps"}],
     ],
     "swaps": [
-        [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔁 Auto-Wave (8 asks)", "callback_data": "psw:queue_start:8"}],
+        [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔁 Auto-Wave (8 asks)", "callback_data": "psw:queue_pick:8"}],
         [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}],
         [{"text": "🧹 Cancel Expired Offers", "callback_data": "psw:stage_cancels"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
     ],
@@ -636,6 +636,7 @@ def send_preset(
     *,
     text: Optional[str] = None,
     custom_buttons: Optional[List[str]] = None,
+    extra_inline_rows: Optional[List[List[Dict[str, str]]]] = None,
     bot_token: Optional[str] = None,
     chat_id: Optional[str] = None,
     silent: bool = False,
@@ -666,8 +667,18 @@ def send_preset(
             chat_id=chat_id,
             silent=silent,
         )
+    if preset in INLINE_ACTION_PRESETS:
+        default_text = PRESETS[preset][0] if preset in PRESETS else "⚠️ Choose an action:"
+        inline_rows = list(INLINE_ACTION_PRESETS[preset]) + list(extra_inline_rows or [])
+        return send_inline(
+            text or default_text,
+            inline_rows,
+            bot_token=bot_token,
+            chat_id=chat_id,
+            silent=silent,
+        )
     if preset not in PRESETS:
-        return {"ok": False, "error": f"Unknown preset: {preset}", "available": sorted(PRESETS.keys())}
+        return {"ok": False, "error": f"Unknown preset: {preset}", "available": sorted(set(PRESETS.keys()) | set(INLINE_ACTION_PRESETS.keys()))}
     # Physically block bare `post` calls without --text (prevents orphan "What next?" clutter!)
     if preset == "post" and not (text or "").strip():
         return {
@@ -676,14 +687,6 @@ def send_preset(
             "reason": "Skipped bare 'post' call without --text (persistent kitchen-sink keyboard stays pinned).",
         }
     default_text, kb, persist, one_time = PRESETS[preset]
-    if preset in INLINE_ACTION_PRESETS:
-        return send_inline(
-            text or default_text,
-            INLINE_ACTION_PRESETS[preset],
-            bot_token=bot_token,
-            chat_id=chat_id,
-            silent=silent,
-        )
     return send_telegram(
         text or default_text,
         reply_markup=build_keyboard_markup(kb, is_persistent=persist, one_time_keyboard=one_time),

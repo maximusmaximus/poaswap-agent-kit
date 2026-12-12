@@ -120,7 +120,7 @@ def _resolve_confirm_op(hint: str) -> Optional[str]:
         "swap": ("sc_swap_take", "sc_swap_offer", "sc_take_complete"),
         "crypto": ("sol_nonce_init",),
         "batch": ("sc_cancels_batch", "sc_offers_batch", "sc_chains_batch"),
-        "key": ("sc_chains_update",),
+        "key": ("poaswap_intent_post", "sc_chains_update"),
         "spend": ("sc_swap_offer", "sc_swap_take"),
     }
     for cand in hint_map.get(hint, ()):
@@ -201,12 +201,15 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             "sc_chains_batch": "✅ Batch chain-link updates submitted!",
             "sc_swap_offer": "✅ Sell offer submitted!",
             "sc_chains_update": "✅ Verified chains-map update submitted!",
+            "poaswap_intent_post": "✅ Signed Buy Intent (RFQ) published on poaswap.io! Active sellers can now fill you.",
         }
         next_rows = None
         if op == "sol_nonce_init":
-            next_rows = [[{"text": "⚡ Buy Cheapest 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "💳 Wallet Balances", "callback_data": "psw:balances"}]]
+            next_rows = [[{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "💳 Wallet Balances", "callback_data": "psw:balances"}]]
         elif op in ("sc_take_complete", "sc_cancels_batch"):
             next_rows = [[{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}]]
+        elif op == "poaswap_intent_post":
+            next_rows = [[{"text": "📊 Book & Price", "callback_data": "psw:book"}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}]]
         return {
             "ok": True,
             "mode": "edit",
@@ -277,22 +280,64 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
         err = str(parsed.get("error") or out[:220] or "Unable to stage buy.")
         return {"ok": False, "mode": "reply", "toast": "Could not stage buy", "text": f"⚠️ {err}", "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}]]}
 
-    if action.startswith("psw:queue_start:"):
+    if action.startswith("psw:queue_pick:"):
         try:
             tgt = max(1, min(50, int(action.split(":", 2)[2].strip())))
         except Exception:
             tgt = 8
+        txt, rows = poaswap_exec.render_wave_price_picker(target_fills=tgt, pair="SOL-solana")
+        return {"ok": True, "mode": "reply", "toast": "Pick your max price cap", "text": txt, "inline_rows": rows}
+
+    if action.startswith("psw:queue_start:"):
+        parts = action.split(":")
+        try:
+            tgt = max(1, min(50, int(parts[2].strip())))
+        except Exception:
+            tgt = 8
+        max_px: Optional[float] = None
+        cap_lbl = "1.25x floor guard"
+        if len(parts) >= 4 and parts[3].strip() and parts[3].strip().lower() != "auto":
+            try:
+                max_px = float(parts[3].strip())
+                cap_lbl = f"<= {parts[3].strip()} SOL/1M"
+            except Exception:
+                max_px = None
         rc, out = _run_captured(
             poaswap_exec.cmd_sc_buy_queue,
             argparse.Namespace(
-                start=True, status=False, stop=False, target_fills=tgt, wave_size=2,
-                pair="SOL-solana", max_price=None, wallet=None, from_crypto=None,
+                pick_price=False, start=True, status=False, stop=False, target_fills=tgt, wave_size=2,
+                pair="SOL-solana", max_price=max_px, wallet=None, from_crypto=None,
                 cheapest_only=False, exclude_maker=None, card=False, notify=True,
             ),
         )
         if rc == 0:
-            return {"ok": True, "mode": "toast_only", "toast": f"🔁 {tgt}-ask wave queue armed!"}
+            return {
+                "ok": True,
+                "mode": "edit",
+                "toast": f"🔁 {tgt}-ask wave queue armed!",
+                "text": f"🔁 Armed {tgt}-ask wave queue ({cap_lbl}) — Wave #1 staged below (or waiting for free slot).",
+                "inline_rows": [[{"text": "📋 Queue Status", "callback_data": "psw:queue_status"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}]],
+            }
         return {"ok": False, "mode": "reply", "toast": "Queue start failed", "text": f"⚠️ Could not start wave queue: {out[:200]}", "inline_rows": None}
+
+    if action.startswith("psw:stage_rfq:"):
+        parts = action.split(":")
+        pair_s = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else "SOL-solana"
+        try:
+            size_i = max(100, min(5_000_000, int(float(parts[3].strip())))) if len(parts) >= 4 else 2_000_000
+        except Exception:
+            size_i = 2_000_000
+        max_px_s = parts[4].strip() if len(parts) >= 5 and parts[4].strip() else "0.0045"
+        rc, out = _run_captured(
+            poaswap_exec.cmd_intent_post,
+            argparse.Namespace(
+                wallet=None, pair=pair_s, size=str(size_i), max_price=max_px_s,
+                ttl=21600, dry_run=True, confirm=None, notify=True,
+            ),
+        )
+        if rc == 0:
+            return {"ok": True, "mode": "toast_only", "toast": "📣 Buy Intent staged — tap Approve below!"}
+        return {"ok": False, "mode": "reply", "toast": "Could not stage RFQ", "text": f"⚠️ Could not stage Buy Intent (RFQ): {out[:220]}", "inline_rows": None}
 
     if action == "psw:queue_stop":
         _run_captured(

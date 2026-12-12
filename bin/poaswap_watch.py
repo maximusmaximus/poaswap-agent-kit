@@ -42,7 +42,7 @@ from poa_tx_guard import (
 )
 from poaswap_cli import rest_get
 from poaswap_keys import load_hosted_account
-from poaswap_notify import notify_process_completed, notify_process_failed, send_preset, send_telegram
+from poaswap_notify import notify_process_completed, notify_process_failed, send_inline, send_preset, send_telegram
 
 TERMINAL_SWAP_STAGES = frozenset({"filled", "released", "expired", "cancelled", "refunded", "failed", "delisted"})
 TX_POLL_INTERVAL_S = 120
@@ -338,6 +338,7 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
     """
     from poaswap_exec import (
         _stage_sc_complete_pointer,
+        build_rfq_fallback_callback,
         list_sc_takes,
         load_buy_queue,
         maybe_prompt_next_buy_wave,
@@ -379,8 +380,21 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
             t["voided_notified"] = True
             save_sc_take(t)
             voided += 1
-            send_telegram(
-                f"🚫 Buy order {short_id(oid, 6, 4)} expired before seller signed — 0 {t.get('asset', 'SOL')} spent."
+            pair_s = f"{t.get('asset', 'SOL')}-{t.get('chain', 'solana')}"
+            try:
+                poa_i = max(100, min(5_000_000, int(float(t.get("poa_amount") or 2_000_000))))
+                want_f = float(t.get("want_amount") or 0)
+                est_px = round(max((want_f * 1_000_000 / poa_i) * 1.25, 0.004), 6) if (want_f > 0 and poa_i > 0) else 0.0045
+            except Exception:
+                poa_i, est_px = 2_000_000, 0.0045
+            rfq_cb = build_rfq_fallback_callback(pair=pair_s, poa_size=max(2_000_000, poa_i), max_price=est_px)
+            send_inline(
+                f"🚫 Buy order {short_id(oid, 6, 4)} expired before seller signed — 0 {t.get('asset', 'SOL')} spent.\n"
+                f"• That seller is now deprioritized. Try the next best seller or post a Buy Intent (RFQ) so active sellers fill you:",
+                [
+                    [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}, {"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}],
+                    [{"text": "🔁 Wave Queue (8 asks)", "callback_data": "psw:queue_pick:8"}],
+                ],
             )
 
     if newly_ready:

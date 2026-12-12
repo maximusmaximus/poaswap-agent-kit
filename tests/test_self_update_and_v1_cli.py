@@ -1046,29 +1046,98 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     self.assertFalse(poaswap_exec.load_buy_queue()["active"])
                     self.assertIn("Multi-Wave Buy Queue Complete! (4/4", sent_inlines[-1][0])
 
-                    # 5. Watcher auto-stages replacement wave when an awaiting_receipt take voids!
+                    # 5. Watcher auto-stages replacement wave when an awaiting_receipt take voids & sends inline RFQ fallback!
+                    void_inlines: list = []
                     poaswap_exec.save_buy_queue({"active": True, "target_fills": 4, "completed_fills": 0, "pair": "SOL-solana", "max_price": 0.004, "wallet": "k01", "from_crypto": "sol-main", "wave_size": 2, "prefer_fast_makers": True, "exclude_makers": [], "last_prompt_at": 0, "waves_staged": 1})
-                    poaswap_exec.save_sc_take({"offer_id": o1, "ref": "ref_void_test", "maker": "poa1FastMkr1111111111111111111111111111111111", "stage": "awaiting_receipt", "taker_wallet": "k01", "asset": "SOL"})
+                    poaswap_exec.save_sc_take({"offer_id": o1, "ref": "ref_void_test", "maker": "poa1FastMkr1111111111111111111111111111111111", "stage": "awaiting_receipt", "taker_wallet": "k01", "asset": "SOL", "chain": "solana", "poa_amount": "1000000", "want_amount": "0.003"})
                     with mock.patch.object(poaswap_exec, "http_request_json", return_value=(410, {"reason": "voided"}, {})), \
                          mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True}), \
-                         mock.patch.object(poaswap_watch, "send_telegram", return_value={"ok": True}):
+                         mock.patch.object(poaswap_watch, "send_inline", side_effect=lambda txt, rows, **kw: void_inlines.append((txt, rows)) or {"ok": True}):
                         wrep = poaswap_watch.process_sc_takes({"swaps": {}})
                     self.assertEqual(wrep["voided"], 1)
                     self.assertTrue((wrep.get("wave_queue") or {}).get("staged"))
-                    # Replacement wave MUST prioritize non-voided maker (o3, o4) over voided maker (o1, o2)!
                     self.assertEqual(wrep["wave_queue"]["offers"], [o3, o4])
+                    self.assertTrue(any("psw:stage_rfq:" in b.get("callback_data", "") for row in void_inlines[-1][1] for b in row))
 
-                    # 6. Inline plugin supports psw:queue_status & psw:queue_stop with zero LLM tokens!
+                    # 6. Inline plugin supports psw:queue_pick:8, psw:queue_start:8:0.0045, psw:queue_status & psw:queue_stop!
                     plug_path = REPO_ROOT / "hermes_plugin" / "poaswap-inline" / "__init__.py"
                     spec = importlib.util.spec_from_file_location("poaswap_inline_wave_test", plug_path)
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
+                    pick_res = mod._execute_psw_action("psw:queue_pick:8")
+                    self.assertTrue(pick_res["ok"])
+                    self.assertIn("Live floor: 0.003 SOL/1M", pick_res["text"])
+                    pick_cbs = [b["callback_data"] for row in pick_res["inline_rows"] for b in row]
+                    self.assertIn("psw:queue_start:8:auto", pick_cbs)
+                    self.assertIn("psw:queue_start:8:0.0045", pick_cbs)
+                    self.assertTrue(any(cb.startswith("psw:stage_rfq:SOL-solana:5000000:") for cb in pick_cbs))
+
+                    (Path(td) / "pending_sc_take.json").unlink(missing_ok=True)
+                    start_cap = mod._execute_psw_action("psw:queue_start:8:0.0045")
+                    self.assertTrue(start_cap["ok"])
+                    self.assertEqual(poaswap_exec.load_buy_queue()["max_price"], 0.0045)
+
                     st_res = mod._execute_psw_action("psw:queue_status")
                     self.assertTrue(st_res["ok"])
                     self.assertIn("Multi-Wave Buy Queue — Active", st_res["text"])
                     stop_res = mod._execute_psw_action("psw:queue_stop")
                     self.assertTrue(stop_res["ok"])
                     self.assertFalse(poaswap_exec.load_buy_queue()["active"])
+
+                    # 7. 1-tap inline Buy Intent (RFQ) fallback lifecycle: psw:stage_rfq -> pending_intent_post.json -> psw:confirm:key -> POST /intents!
+                    draft_body = {
+                        "type": "poaswap-intent-v1",
+                        "agent": taker_poa["address"],
+                        "side": "buy",
+                        "pair": "SOL|solana",
+                        "size": "2000000",
+                        "max_price": "0.0045",
+                        "created": 1797117744,
+                        "expires": 1797139344,
+                        "nonce": "6d40df2238ad",
+                    }
+                    draft_canon = json.dumps(draft_body, sort_keys=True, separators=(",", ":"))
+                    posted_rfqs: list = []
+
+                    def _rfq_rest_get(path, params=None):
+                        if path == "/intents/draft":
+                            return 200, {"body": draft_body, "canonical": draft_canon, "action_id": "act_rfq_123"}
+                        return 200, {"fills": []}
+
+                    def _rfq_rest_post(path, body=None):
+                        posted_rfqs.append((path, body))
+                        return 201, {"ok": True, "id": "intent_123"}
+
+                    with mock.patch.object(poaswap_exec, "rest_get", side_effect=_rfq_rest_get), \
+                         mock.patch.object(poaswap_exec, "rest_post", side_effect=_rfq_rest_post), \
+                         mock.patch.object(poaswap_exec, "notify_process_completed", return_value={"ok": True}):
+                        rfq_stage = mod._execute_psw_action("psw:stage_rfq:SOL-solana:2000000:0.0045")
+                        self.assertTrue(rfq_stage["ok"])
+                        self.assertTrue((Path(td) / "pending_intent_post.json").is_file())
+                        self.assertEqual(sent_presets[-1][0], "confirm-key")
+
+                        rfq_confirm = mod._execute_psw_action("psw:confirm:key")
+                        self.assertTrue(rfq_confirm["ok"])
+                        self.assertIn("Buy Intent (RFQ) published", rfq_confirm["text"])
+                        self.assertEqual(len(posted_rfqs), 1)
+                        self.assertEqual(posted_rfqs[0][0], "/intents")
+                        self.assertEqual(posted_rfqs[0][1]["confirm"], "act_rfq_123")
+                        self.assertFalse((Path(td) / "pending_intent_post.json").is_file())
+
+                    # 8. Real send_preset("confirm-swap-wave", extra_inline_rows=...) succeeds & appends RFQ row!
+                    import poaswap_notify
+                    raw_sent: list = []
+                    with mock.patch.object(poaswap_notify, "send_telegram", side_effect=lambda txt, **kw: raw_sent.append((txt, kw.get("reply_markup"))) or {"ok": True}):
+                        r_wave = poaswap_notify.send_preset(
+                            "confirm-swap-wave",
+                            text="Wave 1",
+                            extra_inline_rows=[[{"text": "📣 Post Buy Intent (RFQ)", "callback_data": "psw:stage_rfq:SOL-solana:2000000:0.0045"}]],
+                        )
+                    self.assertTrue(r_wave["ok"])
+                    all_cbs = [b["callback_data"] for row in raw_sent[-1][1]["inline_keyboard"] for b in row]
+                    self.assertIn("psw:confirm:swap", all_cbs)
+                    self.assertIn("psw:queue_stop", all_cbs)
+                    self.assertIn("psw:stage_rfq:SOL-solana:2000000:0.0045", all_cbs)
             finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)

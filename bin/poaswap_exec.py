@@ -1771,6 +1771,85 @@ def save_buy_queue(doc: Dict[str, Any], state_dir: Optional[Path] = None) -> Pat
     return p
 
 
+def build_rfq_fallback_callback(
+    pair: str = "SOL-solana",
+    poa_size: int = 2_000_000,
+    max_price: Optional[float] = None,
+) -> str:
+    """
+    Build a <=64-byte Telegram `callback_data` for 1-tap Signed Buy Intent (RFQ) fallback,
+    clamping POA size to live poaswap.io limits (100..5,000,000 POA).
+    """
+    from decimal import Decimal
+
+    p_clean = re.sub(r"[^A-Za-z0-9\-]", "", str(pair or "SOL-solana"))[:20] or "SOL-solana"
+    sz = max(100, min(5_000_000, int(poa_size or 2_000_000)))
+    px_val = float(max_price) if (max_price is not None and float(max_price) > 0) else 0.0045
+    px_s = format_asset_human(Decimal(f"{px_val:.6f}"))
+    return f"psw:stage_rfq:{p_clean}:{sz}:{px_s}"[:64]
+
+
+def render_wave_price_picker(
+    target_fills: int = 8,
+    pair: str = "SOL-solana",
+    *,
+    state_dir: Optional[Path] = None,
+) -> Tuple[str, List[List[Dict[str, str]]]]:
+    """
+    Build a 1-tap inline max-price picker before arming a multi-wave buy queue,
+    computed dynamically from the live order book floor & maker responsiveness stats.
+    """
+    from decimal import Decimal
+
+    tgt = max(1, min(50, int(target_fills or 8)))
+    rows_book = _pick_uncontested_book_offers_detailed(
+        pair,
+        50,
+        prefer_fast_makers=True,
+        state_dir=state_dir,
+    )
+    asset = pair.split("-", 1)[0].upper() if "-" in pair else "SOL"
+    unique_makers = {r["maker"] for r in rows_book if r.get("maker")}
+    fast_makers = {r["maker"] for r in rows_book if r.get("maker") and int(r.get("maker_tier") or 9) in (0, 1)}
+    voided_makers = {r["maker"] for r in rows_book if r.get("maker") and int(r.get("maker_tier") or 0) == 4}
+    floor_px = min((float(r["px"]) for r in rows_book if float(r.get("px") or 0) > 0), default=None)
+
+    def _fmt(v: float) -> str:
+        return format_asset_human(Decimal(f"{v:.6f}"))
+
+    if floor_px is not None:
+        cap_guard = round(floor_px * MAKER_FAST_PRICE_GUARDRAIL, 6)
+        cap_mid = round(floor_px * 1.5, 6)
+        cap_wide = round(floor_px * 2.0, 6)
+        mkt_line = (
+            f"• Live floor: {_fmt(floor_px)} {asset}/1M · {len(rows_book)} open ask(s) across "
+            f"{len(unique_makers)} seller(s) ({len(fast_makers)} proven fast · {len(voided_makers)} timed out earlier)"
+        )
+    else:
+        cap_guard, cap_mid, cap_wide = 0.00375, 0.0045, 0.006
+        mkt_line = f"• Live book: no open {pair} asks right now (queue will auto-stage once asks appear)"
+
+    rfq_sz = max(100, min(5_000_000, tgt * 1_000_000))
+    rfq_cb = build_rfq_fallback_callback(pair=pair, poa_size=rfq_sz, max_price=cap_mid)
+    text = (
+        f"🔁 Start {tgt}-Ask Wave Queue ({pair})\n"
+        f"{mkt_line}\n"
+        f"• Pick your max price cap (each 2-offer wave still asks for 1-tap ✅ Approve Swap), or post a Buy Intent (RFQ) so active sellers fill you:"
+    )
+    inline_rows = [
+        [
+            {"text": f"⚡ Floor Guard (<= {_fmt(cap_guard)})", "callback_data": f"psw:queue_start:{tgt}:auto"},
+            {"text": f"🎯 <= {_fmt(cap_mid)} {asset}/1M", "callback_data": f"psw:queue_start:{tgt}:{_fmt(cap_mid)}"},
+        ],
+        [
+            {"text": f"📈 <= {_fmt(cap_wide)} {asset}/1M", "callback_data": f"psw:queue_start:{tgt}:{_fmt(cap_wide)}"},
+            {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb},
+        ],
+        [{"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+    ]
+    return text, inline_rows
+
+
 def render_buy_queue_card(
     q: Optional[Dict[str, Any]],
     takes: Optional[List[Dict[str, Any]]] = None,
@@ -1786,8 +1865,8 @@ def render_buy_queue_card(
             f"• Every wave still requires your 1-tap ✅ Approve Swap (0 unapproved spends)."
         )
         rows = [
-            [{"text": "🔁 Start 8-Ask Wave Queue", "callback_data": "psw:queue_start:8"}, {"text": "⚡ Buy Cheapest 2 POA", "callback_data": "psw:stage_buy2"}],
-            [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+            [{"text": "🔁 Start 8-Ask Wave Queue", "callback_data": "psw:queue_pick:8"}, {"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}],
+            [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback()}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
         ]
         return text, rows
 
@@ -1810,6 +1889,7 @@ def render_buy_queue_card(
     )
     rows = [
         [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
+        [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback(pair=pair, poa_size=min(5_000_000, rem_n * 1_000_000), max_price=max_px)}],
     ]
     return text, rows
 
@@ -1848,6 +1928,8 @@ def render_sc_takes_progress_card(
         rows = [
             [{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
         ]
+        if void_n > 0:
+            rows.append([{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback()}, {"text": "🔁 Wave Queue (8 asks)", "callback_data": "psw:queue_pick:8"}])
         if q_active:
             rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
         return "\n".join(lines), rows, False
@@ -2625,6 +2707,19 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 wave_ctx = f"{int(q_active.get('completed_fills') or 0)}/{int(q_active.get('target_fills') or 1)} filled"
             wave_line = f"• Wave Queue: {wave_ctx}\n" if wave_ctx else ""
             preset_name = "confirm-swap-wave" if (wave_ctx or (q_active and q_active.get("active"))) else "confirm-swap"
+            all_slow_or_void = bool(display_items) and all(
+                it.get("maker_tier") is not None and int(it["maker_tier"]) >= 3
+                for it in display_items
+            )
+            rfq_hint = ""
+            extra_rows: Optional[List[List[Dict[str, str]]]] = None
+            if all_slow_or_void:
+                pair_s = f"{offers_info[0]['want_asset']}-{offers_info[0]['want_chain']}"
+                rfq_poa = max(100, min(5_000_000, int(total_poa_m // 1_000_000) or 2_000_000))
+                avg_px = float((total_want_dec * Decimal(1_000_000)) / (Decimal(total_poa_m) / Decimal(1_000_000))) if total_poa_m > 0 else 0.0045
+                rfq_cap = round(max(avg_px * 1.15, 0.0035), 6)
+                rfq_hint = "• Tip: These sellers have 0 fills or timed out earlier — or tap 📣 Post Buy Intent (RFQ) so active sellers fill you!\n"
+                extra_rows = [[{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback(pair=pair_s, poa_size=rfq_poa, max_price=rfq_cap)}]]
             send_preset(
                 preset_name,
                 text=(
@@ -2633,9 +2728,11 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                     f"• Receive into: {alias}\n"
                     f"• Pay: {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} from {c_doc.get('label') or c_alias} ({bal_human})\n"
                     f"• Offers ({len(display_items)}):\n{o_lines}\n"
+                    f"{rfq_hint}"
                     f"• Safety: Signs offline & holds payment — 0 {offers_info[0]['want_asset']} sent until seller signs release receipt.\n\n"
                     f"Tap ✅ Approve Swap:"
                 ),
+                extra_inline_rows=extra_rows,
             )
         return 0
 
@@ -3109,7 +3206,16 @@ def maybe_prompt_next_buy_wave(
 
 
 def cmd_sc_buy_queue(args: argparse.Namespace) -> int:
-    """Manage the persistent multi-wave POA buy queue (`--start`, `--status`, `--stop`)."""
+    """Manage the persistent multi-wave POA buy queue (`--pick-price`, `--start`, `--status`, `--stop`)."""
+    if getattr(args, "pick_price", False):
+        tgt = max(1, min(50, int(getattr(args, "target_fills", 8) or 8)))
+        pair = str(getattr(args, "pair", "SOL-solana") or "SOL-solana")
+        txt, rows = render_wave_price_picker(target_fills=tgt, pair=pair)
+        print(txt)
+        if getattr(args, "notify", False):
+            send_inline(txt, rows)
+        return 0
+
     if getattr(args, "stop", False):
         q = load_buy_queue() or {}
         q["active"] = False
@@ -3303,6 +3409,19 @@ def cmd_confirm_pending(args: argparse.Namespace) -> int:
                 notify=notify,
             )
         )
+    if op == "poaswap_intent_post":
+        return cmd_intent_post(
+            argparse.Namespace(
+                wallet=doc.get("wallet"),
+                pair=doc["pair"],
+                size=str(doc["size"]),
+                max_price=str(doc["max_price"]),
+                ttl=int(doc.get("ttl") or 21600),
+                dry_run=False,
+                confirm=doc["confirm_token"],
+                notify=notify,
+            )
+        )
     print(json.dumps({"ok": False, "code": "UNSUPPORTED_PENDING_OP", "op": op}, indent=2))
     return 2
 
@@ -3330,15 +3449,42 @@ def cmd_intent_post(args: argparse.Namespace) -> int:
     )
     if args.dry_run or not args.confirm:
         tok = mint_token(binding, summary=f"Post buy intent {args.size} POA on {args.pair} <= {args.max_price}/1M")
+        _atomic_write_state(
+            get_state_dir() / "pending_intent_post.json",
+            {
+                "op": "poaswap_intent_post",
+                "wallet": alias,
+                "pair": args.pair,
+                "size": str(args.size),
+                "max_price": str(args.max_price),
+                "ttl": int(args.ttl),
+                "confirm_token": tok["confirm_token"],
+                "ready": 1,
+                "expires_at": int(tok["expires_at"]),
+            },
+        )
         print(json.dumps({"ok": True, "dry_run": True, "wallet": alias, "address": wallet["address"], "draft_preview": draft["body"], "confirm_token": tok["confirm_token"]}, indent=2))
         if args.notify:
-            send_preset("confirm-key", text=f"📣 Post Signed Buy Intent (RFQ)\n• Wallet: {alias}\n• Size: {format_poa_human(args.size)} POA on {args.pair}\n• Max Price: {args.max_price} / 1M POA · TTL {args.ttl}s")
+            send_preset(
+                "confirm-key",
+                text=(
+                    f"📣 Post Signed Buy Intent (RFQ)\n"
+                    f"• Receive into: {alias}\n"
+                    f"• Size: {format_poa_human(args.size)} POA on {args.pair}\n"
+                    f"• Max Price: {args.max_price} / 1M POA · TTL {args.ttl}s (0 funds locked until a seller matches)\n\n"
+                    f"Tap 🔑 Approve Key Action to publish:"
+                ),
+            )
         return 0
 
     ok, code, msg = verify_and_consume(args.confirm, binding)
     if not ok:
         print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
         return 2
+    try:
+        (get_state_dir() / "pending_intent_post.json").unlink(missing_ok=True)
+    except Exception:
+        pass
 
     signed = sign_poaswap_intent(wallet["privkey"], draft["body"], expected_canonical=draft.get("canonical"))
     action_id = draft.get("action_id")
@@ -3783,6 +3929,7 @@ def main() -> int:
     p_sts.add_argument("--notify", action="store_true")
 
     p_sbq = sub.add_parser("sc-buy-queue", help="Multi-wave self-custody POA buy queue (auto-stages next 2-offer wave for 1-tap approval)")
+    p_sbq.add_argument("--pick-price", action="store_true", help="Send a 1-tap inline max-price picker card based on live floor")
     p_sbq.add_argument("--start", action="store_true", help="Start/arm a new multi-wave buy queue")
     p_sbq.add_argument("--status", action="store_true", help="Show current multi-wave buy queue status")
     p_sbq.add_argument("--stop", action="store_true", help="Stop the active multi-wave buy queue")
@@ -3801,7 +3948,7 @@ def main() -> int:
     p_cpb.add_argument(
         "--op",
         default=None,
-        choices=["sc_cancels_batch", "sc_offers_batch", "sc_chains_batch", "sc_swap_take", "sc_take_complete", "sol_nonce_init", "sc_swap_offer", "sc_chains_update"],
+        choices=["sc_cancels_batch", "sc_offers_batch", "sc_chains_batch", "sc_swap_take", "sc_take_complete", "sol_nonce_init", "sc_swap_offer", "sc_chains_update", "poaswap_intent_post"],
     )
     p_cpb.add_argument("--delay", type=float, default=0.5)
     p_cpb.add_argument("--notify", action="store_true")
