@@ -33,6 +33,7 @@ from poa_crypto import b58decode, b58encode
 # ── Solana Constants & Pure-Math Ed25519 Curve Check (RFC 8032) ──────────────
 
 SOL_SYSTEM_PROGRAM = b"\x00" * 32
+SOL_COMPUTE_BUDGET_PROGRAM = b58decode("ComputeBudget111111111111111111111111111111", expected_len=32)
 SOL_TOKEN_PROGRAM = b58decode("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", expected_len=32)
 SOL_ATA_PROGRAM = b58decode("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL", expected_len=32)
 SOL_SYSVAR_RECENT_BLOCKHASHES = b58decode("SysvarRecentB1ockHashes11111111111111111111", expected_len=32)
@@ -255,6 +256,20 @@ def sol_ix_transfer(from_b58: str, to_b58: str, lamports: int) -> Dict[str, Any]
             (b58decode(to_b58, expected_len=32), False, True),
         ],
         "data": struct.pack("<IQ", 2, int(lamports)),
+    }
+
+
+def sol_ix_set_compute_unit_limit(units: int) -> Dict[str, Any]:
+    """
+    ComputeBudgetProgram::SetComputeUnitLimit (opcode 2, 0 extra lamports fee).
+    Used when re-signing a durable-nonce payment after a prior voided hold so the
+    Solana transaction signature (`ref`) is guaranteed fresh without advancing the nonce on-chain.
+    """
+    u = max(50_000, min(1_400_000, int(units)))
+    return {
+        "program_id": SOL_COMPUTE_BUDGET_PROGRAM,
+        "accounts": [],
+        "data": struct.pack("<BI", 2, u),
     }
 
 

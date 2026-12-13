@@ -50,6 +50,7 @@ from poa_chain_crypto import (
     sol_ix_create_account_with_seed,
     sol_ix_create_ata_idempotent,
     sol_ix_initialize_nonce_account,
+    sol_ix_set_compute_unit_limit,
     sol_ix_spl_transfer_checked,
     sol_ix_transfer,
     sol_ix_withdraw_nonce_account,
@@ -344,32 +345,36 @@ def sol_sign_durable_transfer(
     *,
     slot: int = 0,
     allow_recent_blockhash: bool = False,
+    compute_unit_limit: Optional[int] = None,
 ) -> Tuple[bytes, str, Dict[str, Any]]:
     """
     Build & sign a Solana SOL payment WITHOUT broadcasting.
     Uses a Solana durable nonce account by default so the signed tx never expires while waiting
     for a POASwap maker's release receipt (`[AdvanceNonceAccount, SystemProgram::Transfer]`).
+    Optional zero-fee `compute_unit_limit` salts the signed message so re-signing after a voided
+    take produces a brand-new unique `ref` signature without spending an on-chain AdvanceNonce tx.
     """
     payer = str(doc["address"])
     ix_xfer = sol_ix_transfer(payer, to_addr, int(lamports))
+    extra_ixs = [sol_ix_set_compute_unit_limit(compute_unit_limit)] if compute_unit_limit is not None else []
     ninfo = sol_fetch_durable_nonce(payer, slot=slot)
     if ninfo.get("initialized") and ninfo.get("nonce_hash"):
         ix_adv = sol_ix_advance_nonce_account(ninfo["nonce_account"], payer)
         raw_tx, sig_b58, _ = sol_compile_and_sign_v0(
             fee_payer_seed_b58=doc["privkey_b58"],
             recent_blockhash_b58=str(ninfo["nonce_hash"]),
-            instructions=[ix_adv, ix_xfer],
+            instructions=[ix_adv, ix_xfer] + extra_ixs,
         )
-        return raw_tx, sig_b58, {"durable_nonce": True, "slot": int(slot), "nonce_account": ninfo["nonce_account"], "nonce_hash": ninfo["nonce_hash"]}
+        return raw_tx, sig_b58, {"durable_nonce": True, "slot": int(slot), "nonce_account": ninfo["nonce_account"], "nonce_hash": ninfo["nonce_hash"], "compute_unit_limit": compute_unit_limit}
     if not allow_recent_blockhash:
         raise RuntimeError(f"NONCE_ACCOUNT_REQUIRED: Durable nonce slot {slot} ({ninfo['nonce_account']}) is not initialized on Solana yet.")
     bh = (sol_rpc("getLatestBlockhash", [{"commitment": "finalized"}]).get("value") or {}).get("blockhash")
     raw_tx, sig_b58, _ = sol_compile_and_sign_v0(
         fee_payer_seed_b58=doc["privkey_b58"],
         recent_blockhash_b58=str(bh),
-        instructions=[ix_xfer],
+        instructions=[ix_xfer] + extra_ixs,
     )
-    return raw_tx, sig_b58, {"durable_nonce": False, "slot": None, "nonce_account": None, "blockhash": bh}
+    return raw_tx, sig_b58, {"durable_nonce": False, "slot": None, "nonce_account": None, "blockhash": bh, "compute_unit_limit": compute_unit_limit}
 
 
 def fetch_sol_balances_batch(addresses: List[str]) -> Dict[str, Dict[str, Any]]:

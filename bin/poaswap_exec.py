@@ -2253,6 +2253,13 @@ def _pick_uncontested_book_offers_detailed(
     promote_cap = float(max_price) if max_price is not None else (floor_px * MAKER_FAST_PRICE_GUARDRAIL)
     recent_fill_makers = _fetch_recent_fill_makers(pair) if prefer_fast_makers else {}
     local_voids = _local_voided_makers(hours=6, state_dir=state_dir)
+    now_s_v = int(time.time())
+    recent_voided_oids = {
+        str(t.get("offer_id") or "").lower()
+        for t in list_sc_takes(state_dir)
+        if t.get("stage") == "voided"
+        and (now_s_v - int(t.get("voided_at") or t.get("updated_at") or 0)) <= 6 * 3600
+    }
 
     scored: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
     for px, oid, maker_addr, ask in eligible:
@@ -2262,11 +2269,12 @@ def _pick_uncontested_book_offers_detailed(
             local_voids,
             ignore_local_voids=include_voided_makers,
         )
+        oid_void_pen = 1 if oid in recent_voided_oids else 0
         if prefer_fast_makers:
             price_bucket = 0 if (px <= promote_cap + 1e-12) else 1
-            sort_key: Tuple[Any, ...] = (price_bucket, tier, med_rank, px, oid)
+            sort_key: Tuple[Any, ...] = (price_bucket, tier, med_rank, px, oid_void_pen, oid)
         else:
-            sort_key = (px, tier, med_rank, oid)
+            sort_key = (px, tier, med_rank, oid_void_pen, oid)
         scored.append(
             (
                 sort_key,
@@ -2331,7 +2339,53 @@ def _inspect_live_offer_for_take(offer_id: str) -> Dict[str, Any]:
                 time.sleep(1.5)
                 continue
             break
+    if sw is None and c_sw in (0, 429, 502, 503, 504):
+        # Fallback to poaswap.io live /book snapshot when minepoa.com temporarily times out
+        cb, book = rest_get("/book", {})
+        if cb == 200 and isinstance(book, dict):
+            for p_blk in (book.get("pairs") or []):
+                if not isinstance(p_blk, dict):
+                    continue
+                for a in (p_blk.get("asks") or []):
+                    if not isinstance(a, dict):
+                        continue
+                    if str(a.get("id") or a.get("offer_id") or "").strip().lower() != oid:
+                        continue
+                    payout = a.get("payout") if isinstance(a.get("payout"), dict) else {}
+                    if a.get("takeable") is False or a.get("spoken_for") is True or a.get("held") is True:
+                        raise RuntimeError(f"OFFER_SPOKEN_FOR: Offer {short_id(oid)} is already held by another taker.")
+                    if payout and str(payout.get("state") or "").lower() != "verified":
+                        raise RuntimeError(f"OFFER_UNVERIFIED: Offer {short_id(oid)} payout address is not verified.")
+                    poa_s = str(a.get("poa") or "0")
+                    want_s = str(a.get("want") or "")
+                    pay_to = str(payout.get("to") or a.get("pay_to") or "").strip()
+                    m_obj = a.get("maker")
+                    m_addr = str((m_obj.get("addr") if isinstance(m_obj, dict) else m_obj) or "")
+                    if want_s and pay_to:
+                        gross_m = parse_poa_to_micros(poa_s, allow_zero=False)
+                        net_m = (gross_m * 99) // 100
+                        sw = {
+                            "offer_id": oid,
+                            "state": "open",
+                            "maker": m_addr,
+                            "poa_locked": format_micros_to_poa(gross_m),
+                            "fee": {"taker_receives_poa": format_micros_to_poa(net_m)},
+                            "want": {
+                                "chain": str(p_blk.get("chain") or "solana").lower(),
+                                "asset": str(p_blk.get("asset") or "SOL"),
+                                "amount": want_s,
+                                "to": pay_to,
+                            },
+                            "expires_ts": int(a.get("expires_ts") or 0),
+                            "takes": {"pending": 0},
+                        }
+                        c_sw = 200
+                        break
+                if sw is not None:
+                    break
     if c_sw != 200 or not isinstance(sw, dict):
+        if c_sw in (0, 429, 502, 503, 504):
+            raise RuntimeError(f"UPSTREAM_TIMEOUT: minepoa.com timed out checking offer {short_id(oid)} (HTTP {c_sw}, 0 funds spent). Please retry in a few seconds.")
         raise RuntimeError(f"OFFER_NOT_FOUND: GET /api/swaps/{short_id(oid)} returned HTTP {c_sw}")
     state = str(sw.get("state") or "").lower()
     if state != "open":
@@ -2552,7 +2606,13 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "code": "PREFLIGHT_BLOCKED", "error": pre_msg}, indent=2))
         return 2
 
-    offers_info = [_inspect_live_offer_for_take(oid) for oid in req_offers]
+    try:
+        offers_info = [_inspect_live_offer_for_take(oid) for oid in req_offers]
+    except RuntimeError as exc:
+        err_s = redact_secrets(str(exc))
+        code_s = err_s.split(":", 1)[0].strip() if ":" in err_s else "OFFER_INSPECT_FAILED"
+        print(json.dumps({"ok": False, "code": code_s, "error": err_s}, indent=2))
+        return 2
     chains_seen = {o["want_chain"] for o in offers_info}
     if len(chains_seen) != 1:
         raise ValueError("All offers in a single sc-swap-take must use the same payment chain.")
@@ -2715,7 +2775,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             "total_pay": f"{format_asset_human(total_want_dec)} {offers_info[0]['want_asset']}",
             "confirm_token": tok["confirm_token"],
         }
-        print(json.dumps(out, indent=2))
+        tg_res: Optional[Dict[str, Any]] = None
         if getattr(args, "notify", False):
             o_lines = "\n".join(
                 (
@@ -2744,7 +2804,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 rfq_cap = round(max(avg_px * 1.15, 0.0035), 6)
                 rfq_hint = "• Tip: These sellers have 0 fills or timed out earlier — or tap 📣 Post Buy Intent (RFQ) so active sellers fill you!\n"
                 extra_rows = [[{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback(pair=pair_s, poa_size=rfq_poa, max_price=rfq_cap)}]]
-            send_preset(
+            tg_res = send_preset(
                 preset_name,
                 text=(
                     f"⚡ Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA (Safe Receipt-First)\n"
@@ -2758,6 +2818,10 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 ),
                 extra_inline_rows=extra_rows,
             )
+            out["telegram_sent"] = bool((tg_res or {}).get("ok"))
+            if not out["telegram_sent"]:
+                out["telegram_error"] = redact_secrets(str((tg_res or {}).get("error") or (tg_res or {}).get("reason") or "Telegram send failed")[:200])
+        print(json.dumps(out, indent=2))
         return 0
 
     ok, code, msg = verify_and_consume(args.confirm, binding)
@@ -2769,9 +2833,12 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     except Exception:
         pass
 
+    import secrets as _secrets
+
     cid = _fetch_minepoa_chain_id()
     results: List[Dict[str, Any]] = []
     ready_now: List[Dict[str, Any]] = []
+    voided_refs = {str(t.get("ref") or "") for t in existing_takes if t.get("stage") == "voided" and t.get("ref")}
 
     for i, o in enumerate(offers_info):
         oid = o["offer_id"]
@@ -2781,8 +2848,8 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         except Exception:
             pass
 
+        lamports = decimal_to_atomic(o["want_amount"], 9) if pay_chain == "solana" else 0
         if pay_chain == "solana":
-            lamports = decimal_to_atomic(o["want_amount"], 9)
             raw_tx, ref_sig, nmeta = sol_sign_durable_transfer(
                 c_doc,
                 o["want_to"],
@@ -2790,6 +2857,17 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 slot=int(slot_assignments[i] or 0),
                 allow_recent_blockhash=allow_recent_bh,
             )
+            if ref_sig in voided_refs:
+                # Prior hold on this same slot/recipient/amount was voided; add zero-fee ComputeBudget salt for fresh ref!
+                salt_cu = 200_000 + (_secrets.randbelow(50_000) + 1)
+                raw_tx, ref_sig, nmeta = sol_sign_durable_transfer(
+                    c_doc,
+                    o["want_to"],
+                    lamports,
+                    slot=int(slot_assignments[i] or 0),
+                    allow_recent_blockhash=allow_recent_bh,
+                    compute_unit_limit=salt_cu,
+                )
             signed_tx_str = base64.b64encode(raw_tx).decode("ascii")
         else:
             wei = decimal_to_atomic(o["want_amount"], 18)
@@ -2818,8 +2896,35 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             chain_id=cid,
         )
         c_reg, reg_resp, _ = http_request_json("POST", f"{MINEPOA_BASE}/api/swap-intent", body=coord_body, timeout=20.0)
+        # Auto-heal if minepoa reports this exact payment ref was previously voided or taken (Solana durable nonce)
+        if pay_chain == "solana" and c_reg in (400, 409):
+            resp_low = str(reg_resp).lower()
+            if "voided" in resp_low or "ref_taken" in resp_low:
+                salt_cu = 200_000 + (_secrets.randbelow(50_000) + 1)
+                raw_tx, ref_sig, nmeta = sol_sign_durable_transfer(
+                    c_doc,
+                    o["want_to"],
+                    lamports,
+                    slot=int(slot_assignments[i] or 0),
+                    allow_recent_blockhash=allow_recent_bh,
+                    compute_unit_limit=salt_cu,
+                )
+                signed_tx_str = base64.b64encode(raw_tx).decode("ascii")
+                coord_body = sign_coord_req(
+                    wallet["privkey"],
+                    op="swap-intent",
+                    fields={"offer": oid, "signed_tx": signed_tx_str},
+                    chain_id=cid,
+                )
+                c_reg, reg_resp, _ = http_request_json("POST", f"{MINEPOA_BASE}/api/swap-intent", body=coord_body, timeout=20.0)
+
         if c_reg not in (200, 201) or not isinstance(reg_resp, dict) or not reg_resp.get("ok"):
-            results.append({"offer_id": oid, "ok": False, "http_status": c_reg, "error": redact_secrets(str(reg_resp)[:220])})
+            err_msg = (
+                str(reg_resp.get("error") or reg_resp.get("reason") or reg_resp)
+                if isinstance(reg_resp, dict)
+                else str(reg_resp)
+            )
+            results.append({"offer_id": oid, "ok": False, "http_status": c_reg, "error": redact_secrets(err_msg[:220])})
             continue
 
         ref_final = str(reg_resp.get("ref") or ref_sig)
@@ -2884,7 +2989,18 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         if q_cur and q_cur.get("active") and q_cur.get("awaiting_user_tap"):
             q_cur["awaiting_user_tap"] = False
             save_buy_queue(q_cur)
-    print(json.dumps({"ok": ok_cnt == len(offers_info), "registered": ok_cnt, "total": len(offers_info), "receipt_ready_now": len(ready_now), "results": results}, indent=2))
+    summary_out: Dict[str, Any] = {
+        "ok": ok_cnt == len(offers_info),
+        "registered": ok_cnt,
+        "total": len(offers_info),
+        "receipt_ready_now": len(ready_now),
+        "results": results,
+    }
+    if ok_cnt < len(offers_info):
+        failed_errs = [str(r.get("error") or f"HTTP {r.get('http_status')}") for r in results if not r.get("ok")]
+        summary_out["code"] = "TAKE_REGISTER_FAILED"
+        summary_out["error"] = failed_errs[0] if failed_errs else "Could not register take with minepoa.com."
+    print(json.dumps(summary_out, indent=2))
     if getattr(args, "notify", False) and ok_cnt > 0:
         if ready_now:
             _stage_sc_complete_pointer(ready_now)
@@ -3505,9 +3621,16 @@ def cmd_intent_post(args: argparse.Namespace) -> int:
                 "expires_at": int(tok["expires_at"]),
             },
         )
-        print(json.dumps({"ok": True, "dry_run": True, "wallet": alias, "address": wallet["address"], "draft_preview": draft["body"], "confirm_token": tok["confirm_token"]}, indent=2))
+        intent_out: Dict[str, Any] = {
+            "ok": True,
+            "dry_run": True,
+            "wallet": alias,
+            "address": wallet["address"],
+            "draft_preview": draft["body"],
+            "confirm_token": tok["confirm_token"],
+        }
         if args.notify:
-            send_preset(
+            tg_i = send_preset(
                 "confirm-key",
                 text=(
                     f"📣 Post Signed Buy Intent (RFQ)\n"
@@ -3517,6 +3640,10 @@ def cmd_intent_post(args: argparse.Namespace) -> int:
                     f"Tap 🔑 Approve Key Action to publish:"
                 ),
             )
+            intent_out["telegram_sent"] = bool((tg_i or {}).get("ok"))
+            if not intent_out["telegram_sent"]:
+                intent_out["telegram_error"] = redact_secrets(str((tg_i or {}).get("error") or (tg_i or {}).get("reason") or "Telegram send failed")[:200])
+        print(json.dumps(intent_out, indent=2))
         return 0
 
     ok, code, msg = verify_and_consume(args.confirm, binding)

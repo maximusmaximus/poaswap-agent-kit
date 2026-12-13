@@ -403,7 +403,14 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
 
         if rc != 0:
             code = str(parsed.get("code") or "ERROR")
-            err = str(parsed.get("error") or out[:220] or "Action did not complete.")
+            err = str(parsed.get("error") or "").strip()
+            if not err and isinstance(parsed.get("results"), list):
+                for r_item in parsed["results"]:
+                    if isinstance(r_item, dict) and not r_item.get("ok") and r_item.get("error"):
+                        err = str(r_item["error"]).strip()
+                        break
+            if not err:
+                err = "Action did not complete (check status below)." if out.strip().startswith("{") else (out[:220] or "Action did not complete.")
             if code == "CONFIRM_TOO_FAST":
                 return {
                     "ok": False,
@@ -638,7 +645,19 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
 
 
 def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
+    if getattr(app, "_poaswap_inline_wired", False):
+        return
+    try:
+        setattr(app, "_poaswap_inline_wired", True)
+    except Exception:
+        pass
     from telegram.ext import ApplicationHandlerStop, CallbackQueryHandler
+
+    async def _safe_answer(query: Any, text: str, *, show_alert: bool = False) -> None:
+        try:
+            await query.answer(text[:190], show_alert=show_alert)
+        except Exception as exc:
+            logger.debug("[poaswap-inline] query.answer ignored (%s)", exc)
 
     async def _on_callback(update: Any, context: Any) -> None:
         query = getattr(update, "callback_query", None)
@@ -648,11 +667,11 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
         if not data.startswith("psw:"):
             return
         if not _is_authorized(update):
-            await query.answer("Unauthorized.", show_alert=True)
+            await _safe_answer(query, "Unauthorized.", show_alert=True)
             raise ApplicationHandlerStop
 
         if data == "psw:noop":
-            await query.answer("⏳ Still working — wait for the current step to finish.", show_alert=False)
+            await _safe_answer(query, "⏳ Still working — wait for the current step to finish.", show_alert=False)
             raise ApplicationHandlerStop
 
         msg = getattr(query, "message", None)
@@ -664,7 +683,8 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
         active_job = _CHAT_IN_FLIGHT.get(cid)
         if active_job is not None:
             el = max(1, int(time.monotonic() - float(active_job.get("started_at") or time.monotonic())))
-            await query.answer(
+            await _safe_answer(
+                query,
                 f"⏳ Busy ({el}s): {active_job.get('label', 'Action')} — wait for it to finish first!",
                 show_alert=False,
             )
@@ -674,7 +694,8 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
         if info["mutating"] and cid in _CHAT_LAST_MUTATION_DONE:
             done_ts, prev_lbl = _CHAT_LAST_MUTATION_DONE[cid]
             if (time.monotonic() - done_ts) < POST_MUTATION_COOLDOWN_S:
-                await query.answer(
+                await _safe_answer(
+                    query,
                     f"✅ '{prev_lbl}' just finished — wait 2s before tapping the next button.",
                     show_alert=False,
                 )

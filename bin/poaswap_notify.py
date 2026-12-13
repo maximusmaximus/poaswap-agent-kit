@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -484,12 +485,26 @@ def send_telegram(
             payload["parse_mode"] = parse_mode
         if reply_markup is not None and idx == len(parts) - 1:
             payload["reply_markup"] = reply_markup
-        code, resp, _ = http_request_json(
-            "POST",
-            f"https://api.telegram.org/bot{tok}/sendMessage",
-            body=payload,
-            timeout=12.0,
-        )
+        code, resp = 0, {}
+        for attempt in range(3):
+            code, resp, _ = http_request_json(
+                "POST",
+                f"https://api.telegram.org/bot{tok}/sendMessage",
+                body=payload,
+                timeout=15.0,
+            )
+            if code == 200 and isinstance(resp, dict):
+                break
+            if code in (0, 429, 500, 502, 503, 504) and attempt < 2:
+                retry_s = 1.0 * (attempt + 1)
+                if code == 429 and isinstance(resp, dict):
+                    try:
+                        retry_s = min(5.0, float(((resp.get("parameters") or {}).get("retry_after")) or retry_s))
+                    except Exception:
+                        pass
+                time.sleep(retry_s)
+                continue
+            break
         if code == 200 and isinstance(resp, dict):
             last_resp = resp
         elif code > 0:
@@ -617,18 +632,24 @@ def edit_telegram_message(
         payload["parse_mode"] = parse_mode
     if inline_rows is not None:
         payload["reply_markup"] = build_inline_markup(inline_rows)
-    code, resp, _ = http_request_json(
-        "POST",
-        f"https://api.telegram.org/bot{tok}/editMessageText",
-        body=payload,
-        timeout=12.0,
-    )
-    if code == 200 and isinstance(resp, dict):
-        return resp
-    err_s = json.dumps(resp) if isinstance(resp, dict) else str(resp)
-    if "message is not modified" in err_s.lower():
-        return {"ok": True, "unchanged": True, "result": {"message_id": int(message_id)}}
-    return {"ok": False, "status": code, "error": redact_secrets(err_s[:300])}
+    code, resp = 0, {}
+    for attempt in range(3):
+        code, resp, _ = http_request_json(
+            "POST",
+            f"https://api.telegram.org/bot{tok}/editMessageText",
+            body=payload,
+            timeout=15.0,
+        )
+        if code == 200 and isinstance(resp, dict):
+            return resp
+        err_s = json.dumps(resp) if isinstance(resp, dict) else str(resp)
+        if "message is not modified" in err_s.lower():
+            return {"ok": True, "unchanged": True, "result": {"message_id": int(message_id)}}
+        if code in (0, 429, 500, 502, 503, 504) and attempt < 2:
+            time.sleep(1.0 * (attempt + 1))
+            continue
+        return {"ok": False, "status": code, "error": redact_secrets(err_s[:300])}
+    return {"ok": False, "status": code, "error": "Telegram edit failed"}
 
 
 def send_preset(

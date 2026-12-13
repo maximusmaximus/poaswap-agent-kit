@@ -1318,6 +1318,12 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     await _call(upd_cool)
                     self.assertTrue(any(d == "psw:cancel" and "wait 2s" in txt for d, txt in answers))
 
+                    # 6. Double-wiring the same app MUST be idempotent (never registers 2 handlers!)
+                    fake_app2 = _FakeApp()
+                    mod._wire_poaswap_telegram(fake_app2, None)
+                    mod._wire_poaswap_telegram(fake_app2, None)
+                    self.assertEqual(len(registered), 2)
+
                 with mock.patch.object(mod, "_is_authorized", return_value=True), \
                      mock.patch.object(mod, "_execute_psw_action", side_effect=_slow_exec):
                     asyncio.run(_run_scenario())
@@ -1326,6 +1332,103 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 mod._CHAT_LAST_MUTATION_DONE.clear()
                 for mname in injected_tg:
                     sys.modules.pop(mname, None)
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_voided_solana_ref_auto_salt_and_telegram_retry(self) -> None:
+        import poa_chain_crypto
+        import poa_crypto
+        import poaswap_keys
+        import poaswap_notify
+        import poaswap_wallet
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                taker_poa = poa_crypto.generate_poa_wallet()
+                poaswap_keys.save_wallet("k01", taker_poa, set_default=True)
+                buyer_sol = poa_chain_crypto.sol_generate_keypair()
+                seller_sol = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-main", chain="solana", kp=buyer_sol, label="SOL Vault", set_default=True)
+                ready_nonce = {"ok": True, "initialized": True, "nonce_account": buyer_sol["address"], "nonce_hash": poa_crypto.b58encode(bytes([7] * 32))}
+
+                # 1. Verify zero-fee ComputeBudget salt produces a brand-new unique ref on the same nonce!
+                with mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce):
+                    _, sig_plain, _ = poaswap_wallet.sol_sign_durable_transfer(buyer_sol, seller_sol["address"], 3_000_000, slot=0)
+                    _, sig_salted, meta_s = poaswap_wallet.sol_sign_durable_transfer(buyer_sol, seller_sol["address"], 3_000_000, slot=0, compute_unit_limit=209357)
+                self.assertNotEqual(sig_plain, sig_salted)
+                self.assertEqual(meta_s["compute_unit_limit"], 209357)
+
+                # 2. If minepoa returns HTTP 400 "this payment ref was voided", cmd_sc_swap_take auto-salts & retries cleanly!
+                oid = "f" * 64
+                live_offer = {
+                    "offer_id": oid,
+                    "maker": taker_poa["address"],
+                    "poa_locked": "1000000.000000",
+                    "taker_receives_poa": "990000.000000",
+                    "want_chain": "solana",
+                    "want_asset": "SOL",
+                    "want_amount": "0.003",
+                    "want_to": seller_sol["address"],
+                    "expires_ts": 1999999999,
+                }
+                seen_txs: list = []
+
+                def _fake_http(method, url, **kw):
+                    if url.endswith("/api/params"):
+                        return 200, {"chain_id": "poa-mainnet-1"}, {}
+                    if url.endswith("/api/swap-intent"):
+                        seen_txs.append((kw.get("body") or {}).get("signed_tx"))
+                        if len(seen_txs) == 1:
+                            return 400, {"error": "this payment ref was voided (self-custody hold expired); sign a FRESH payment and register that"}, {}
+                        return 200, {"ok": True, "offer": oid, "ref": "fresh_salted_ref_1", "receipt_ready": False, "hold_s": 1800, "grace_s": 1800}, {}
+                    return 404, {}, {}
+
+                buf_d = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}), \
+                     contextlib.redirect_stdout(buf_d):
+                    rc_d = poaswap_exec.cmd_sc_swap_take(
+                        argparse.Namespace(offer=oid, auto=False, pair="SOL-solana", count=1, max_price=None, wallet="k01", from_crypto="sol-main", nonce_slot=None, allow_recent_blockhash=False, dry_run=True, confirm=None, notify=True)
+                    )
+                self.assertEqual(rc_d, 0)
+                self.assertTrue(json.loads(buf_d.getvalue())["telegram_sent"])
+
+                buf_c = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
+                     mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_http), \
+                     mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True}), \
+                     contextlib.redirect_stdout(buf_c):
+                    rc_c = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_swap_take", delay=0.0, notify=True))
+                self.assertEqual(rc_c, 0)
+                self.assertEqual(len(seen_txs), 2)
+                self.assertNotEqual(seen_txs[0], seen_txs[1])
+
+                # 3. send_telegram retries transient ConnectTimeout (HTTP 0) and delivers on attempt #2!
+                tg_calls = []
+
+                def _flaky_tg(method, url, **kw):
+                    tg_calls.append(url)
+                    if len(tg_calls) == 1:
+                        return 0, {"error": "ConnectTimeout"}, {}
+                    return 200, {"ok": True, "result": {"message_id": 555}}, {}
+
+                with mock.patch.object(poaswap_notify, "http_request_json", side_effect=_flaky_tg), \
+                     mock.patch("time.sleep", return_value=None):
+                    r_tg = poaswap_notify.send_telegram("Hello", bot_token="123:testtok", chat_id="12345")
+                self.assertTrue(r_tg["ok"])
+                self.assertEqual(len(tg_calls), 2)
+            finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)
                 else:
