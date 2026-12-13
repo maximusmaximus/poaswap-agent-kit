@@ -2682,6 +2682,8 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
 
         tok = mint_token(
             binding,
+            ttl_s=900,
+            allow_long_ttl=True,
             summary=f"Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA for {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} (receipt-first)",
         )
         _atomic_write_state(
@@ -2877,6 +2879,11 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         )
 
     ok_cnt = sum(1 for r in results if r.get("ok"))
+    if ok_cnt > 0:
+        q_cur = load_buy_queue()
+        if q_cur and q_cur.get("active") and q_cur.get("awaiting_user_tap"):
+            q_cur["awaiting_user_tap"] = False
+            save_buy_queue(q_cur)
     print(json.dumps({"ok": ok_cnt == len(offers_info), "registered": ok_cnt, "total": len(offers_info), "receipt_ready_now": len(ready_now), "results": results}, indent=2))
     if getattr(args, "notify", False) and ok_cnt > 0:
         if ready_now:
@@ -3136,12 +3143,14 @@ def maybe_prompt_next_buy_wave(
     now_s = int(time.time())
     if completed_delta > 0:
         q["completed_fills"] = int(q.get("completed_fills") or 0) + int(completed_delta)
+        q["awaiting_user_tap"] = False
         save_buy_queue(q, state_dir)
 
     tgt = max(1, int(q.get("target_fills") or 1))
     done = int(q.get("completed_fills") or 0)
     if done >= tgt:
         q["active"] = False
+        q["awaiting_user_tap"] = False
         q["completed_at"] = now_s
         save_buy_queue(q, state_dir)
         if notify:
@@ -3168,6 +3177,10 @@ def maybe_prompt_next_buy_wave(
     for pending_op in ("sc_swap_take", "sc_take_complete", "sol_nonce_init"):
         if _load_active_pending_batches(op=pending_op):
             return {"active": True, "staged": False, "reason": "pending_approval_exists", "pending_op": pending_op}
+
+    # Never spam duplicate wave cards every few minutes when a wave was already sent and untouched
+    if not force_stage and q.get("awaiting_user_tap"):
+        return {"active": True, "staged": False, "reason": "awaiting_user_tap"}
 
     last_prompt = int(q.get("last_prompt_at") or 0)
     if not force_stage and last_prompt and (now_s - last_prompt) < int(min_prompt_interval_s):
@@ -3213,6 +3226,7 @@ def maybe_prompt_next_buy_wave(
     q["last_prompt_at"] = now_s
     if rc == 0:
         q["waves_staged"] = next_wave_num
+        q["awaiting_user_tap"] = True
         save_buy_queue(q, state_dir)
         return {"active": True, "staged": True, "wave": next_wave_num, "count": want_cnt, "offers": [o.get("offer_id") for o in (parsed.get("offers") or [])]}
 
@@ -3279,6 +3293,7 @@ def cmd_sc_buy_queue(args: argparse.Namespace) -> int:
             "exclude_makers": excl_makers,
             "last_prompt_at": 0,
             "waves_staged": 0,
+            "awaiting_user_tap": False,
             "created_at": now_s,
             "updated_at": now_s,
         }

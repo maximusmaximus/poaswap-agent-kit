@@ -1138,7 +1138,194 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     self.assertIn("psw:confirm:swap", all_cbs)
                     self.assertIn("psw:queue_stop", all_cbs)
                     self.assertIn("psw:stage_rfq:SOL-solana:2000000:0.0045", all_cbs)
+
+                    # 9. Wave anti-spam guard: once Wave #1 was staged (awaiting_user_tap=True), even if pending expires untouched, watcher MUST NOT spam Wave #2..#8!
+                    poaswap_exec.save_buy_queue({"active": True, "target_fills": 8, "completed_fills": 0, "pair": "SOL-solana", "max_price": None, "wallet": "k01", "from_crypto": "sol-main", "wave_size": 2, "prefer_fast_makers": True, "exclude_makers": [], "last_prompt_at": 0, "waves_staged": 1, "awaiting_user_tap": True})
+                    (Path(td) / "pending_sc_take.json").unlink(missing_ok=True)
+                    no_spam = poaswap_exec.maybe_prompt_next_buy_wave(completed_delta=0, notify=True, force_stage=False)
+                    self.assertFalse(no_spam["staged"])
+                    self.assertEqual(no_spam["reason"], "awaiting_user_tap")
             finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_inline_button_state_machine_chat_lock_and_cooldown(self) -> None:
+        import asyncio
+        import importlib.util
+        import threading
+        import types
+        from types import SimpleNamespace
+
+        # Provide minimal telegram stub when python-telegram-bot is not installed (e.g. lean CI)
+        injected_tg = []
+        try:
+            import telegram  # noqa: F401
+            import telegram.ext  # noqa: F401
+        except ImportError:
+            class _FakeStop(Exception):
+                pass
+
+            class _FakeBtn:
+                def __init__(self, text="", callback_data=None, url=None):
+                    self.text = text
+                    self.callback_data = callback_data
+                    self.url = url
+
+            class _FakeKb:
+                def __init__(self, inline_keyboard):
+                    self.inline_keyboard = inline_keyboard
+
+            class _FakeCBHandler:
+                def __init__(self, callback, pattern=None):
+                    self.callback = callback
+                    self.pattern = pattern
+
+            tg_mod = types.ModuleType("telegram")
+            tg_mod.InlineKeyboardButton = _FakeBtn
+            tg_mod.InlineKeyboardMarkup = _FakeKb
+            tg_ext = types.ModuleType("telegram.ext")
+            tg_ext.ApplicationHandlerStop = _FakeStop
+            tg_ext.CallbackQueryHandler = _FakeCBHandler
+            sys.modules["telegram"] = tg_mod
+            sys.modules["telegram.ext"] = tg_ext
+            injected_tg = ["telegram", "telegram.ext"]
+
+        plug_path = REPO_ROOT / "hermes_plugin" / "poaswap-inline" / "__init__.py"
+        spec = importlib.util.spec_from_file_location("poaswap_inline_fsm_test", plug_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        registered: list = []
+
+        class _FakeApp:
+            def add_handler(self, h):
+                registered.append(h)
+
+        mod._wire_poaswap_telegram(_FakeApp(), None)
+        self.assertEqual(len(registered), 1)
+        on_cb = registered[0].callback
+        from telegram.ext import ApplicationHandlerStop
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                (Path(td) / "pending_sc_take.json").write_text(
+                    json.dumps({"op": "sc_swap_take", "confirm_token": "psw1_" + "a" * 32, "expires_at": int(time.time()) + 900}),
+                    encoding="utf-8",
+                )
+                desc = mod._describe_action("psw:confirm:swap")
+                self.assertEqual(desc["short"], "Approving Swap")
+                self.assertIn("0 SOL sent yet", desc["working"])
+                self.assertTrue(desc["mutating"])
+
+                edits: list = []
+                answers: list = []
+                replies: list = []
+
+                class _FakeMsg:
+                    def __init__(self, cid, mid, text, markup=None):
+                        self.chat_id = cid
+                        self.message_id = mid
+                        self.text = text
+                        self.reply_markup = markup
+
+                    async def reply_text(self, text, **kw):
+                        replies.append((text, kw.get("reply_markup")))
+
+                class _FakeQuery:
+                    def __init__(self, data, msg):
+                        self.data = data
+                        self.message = msg
+
+                    async def answer(self, text="", **kw):
+                        answers.append((self.data, text))
+
+                    async def edit_message_text(self, text, **kw):
+                        edits.append((self.message.message_id, text, kw.get("reply_markup")))
+                        self.message.text = text
+
+                    async def edit_message_reply_markup(self, **kw):
+                        edits.append((self.message.message_id, "<markup>", kw.get("reply_markup")))
+
+                started_ev = threading.Event()
+                release_ev = threading.Event()
+
+                def _slow_exec(action, *, message_id=None):
+                    if action == "psw:confirm:swap":
+                        started_ev.set()
+                        release_ev.wait(timeout=3.0)
+                        return {
+                            "ok": True,
+                            "mode": "edit",
+                            "preserve_context": True,
+                            "toast": "✅ Done!",
+                            "text": "✅ Approved (16:05:00) — Registered 2/2 POA buy(s) (0 SOL sent yet).",
+                            "inline_rows": None,
+                        }
+                    return {"ok": True, "mode": "reply", "toast": "Updated", "text": "Book card", "inline_rows": None}
+
+                orig_card = "⚡ Buy 1.98M POA (Safe Receipt-First)\n• Pay: 0.006 SOL\n\nTap ✅ Approve Swap:"
+                msg1 = _FakeMsg(123456789, 101, orig_card, markup="ORIG_KB")
+                msg2 = _FakeMsg(123456789, 102, "Older card", markup="OLD_KB")
+
+                async def _run_scenario():
+                    mod._CHAT_IN_FLIGHT.clear()
+                    mod._CHAT_LAST_MUTATION_DONE.clear()
+                    upd1 = SimpleNamespace(callback_query=_FakeQuery("psw:confirm:swap", msg1), effective_user=SimpleNamespace(id=123456789), effective_chat=SimpleNamespace(id=123456789))
+                    upd_busy = SimpleNamespace(callback_query=_FakeQuery("psw:cancel", msg2), effective_user=SimpleNamespace(id=123456789), effective_chat=SimpleNamespace(id=123456789))
+                    upd_noop = SimpleNamespace(callback_query=_FakeQuery("psw:noop", msg1), effective_user=SimpleNamespace(id=123456789), effective_chat=SimpleNamespace(id=123456789))
+                    upd_cool = SimpleNamespace(callback_query=_FakeQuery("psw:cancel", msg2), effective_user=SimpleNamespace(id=123456789), effective_chat=SimpleNamespace(id=123456789))
+
+                    async def _call(u):
+                        try:
+                            await on_cb(u, None)
+                        except ApplicationHandlerStop:
+                            pass
+
+                    t1 = asyncio.create_task(_call(upd1))
+                    for _ in range(50):
+                        if started_ev.is_set():
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(started_ev.is_set())
+
+                    # 1. While msg1 is running, msg1 MUST have locked pill + in-progress working status!
+                    self.assertGreaterEqual(len(edits), 1)
+                    self.assertIn("⏳ Approving Swap", edits[0][1])
+                    self.assertEqual(edits[0][2].inline_keyboard[0][0].callback_data, "psw:noop")
+
+                    # 2. Tapping a DIFFERENT message's Cancel button in the same chat MUST be blocked!
+                    await _call(upd_busy)
+                    self.assertTrue(any(d == "psw:cancel" and "Busy" in txt for d, txt in answers))
+
+                    # 3. Tapping the locked psw:noop pill MUST answer cleanly and do nothing!
+                    await _call(upd_noop)
+                    self.assertTrue(any(d == "psw:noop" and "Still working" in txt for d, txt in answers))
+
+                    # 4. Release first tap -> final edit preserves original summary (without "Tap ✅") + stamps final status!
+                    release_ev.set()
+                    await t1
+                    final_txt = edits[-1][1]
+                    self.assertIn("⚡ Buy 1.98M POA", final_txt)
+                    self.assertNotIn("Tap ✅ Approve Swap:", final_txt)
+                    self.assertIn("✅ Approved (16:05:00) — Registered 2/2 POA buy(s)", final_txt)
+                    self.assertIsNone(edits[-1][2])
+
+                    # 5. Immediate mutating tap within 2s cooldown MUST be blocked by post-mutation shield!
+                    await _call(upd_cool)
+                    self.assertTrue(any(d == "psw:cancel" and "wait 2s" in txt for d, txt in answers))
+
+                with mock.patch.object(mod, "_is_authorized", return_value=True), \
+                     mock.patch.object(mod, "_execute_psw_action", side_effect=_slow_exec):
+                    asyncio.run(_run_scenario())
+            finally:
+                mod._CHAT_IN_FLIGHT.clear()
+                mod._CHAT_LAST_MUTATION_DONE.clear()
+                for mname in injected_tg:
+                    sys.modules.pop(mname, None)
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)
                 else:

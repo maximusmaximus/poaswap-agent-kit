@@ -4,9 +4,12 @@ poaswap-inline — Native Hermes Telegram Inline Button Plugin for POASWAP-AGENT
 Registers a scoped `CallbackQueryHandler(pattern=r"^psw:")` ahead of Hermes core handlers
 via `ctx.register_telegram_handler(...)` so inline approvals (`✅ Approve Swap`,
 `✅ Complete Swap Take`, `✅ Approve Crypto Tx`, `✅ Approve Batch`, `🔑 Approve Key Action`),
-live buy-progress refreshes (`🔄 Check Now`), and quick action cards execute directly in
-Python with:
-  - ZERO double-tap interruptions (per-message lock + immediate button disable)
+live buy-progress refreshes (`🔄 Check Now`), wave price-cap pickers, and quick action cards
+execute directly in Python with:
+  - Explicit live state machine on EVERY button press (instant in-message progress banner,
+    locked status pill `[⏳ Working...]`, 5s elapsed heartbeat, and final stamped outcome)
+  - Chat-wide concurrency lock + 2s post-mutation mis-tap shield (prevents accidental double-taps
+    or hitting adjacent buttons during network latency)
   - ZERO LLM inference tokens or context-window bloat
   - Strict `TELEGRAM_ALLOWED_USERS` authorization (fail-closed)
 """
@@ -20,6 +23,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -27,7 +31,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-_IN_FLIGHT: Set[Tuple[str, int]] = set()
+_STATUS_DIVIDER = "\n\n───\n"
+POST_MUTATION_COOLDOWN_S = 2.0
+HEARTBEAT_INTERVAL_S = 5.0
+_MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_")
+
+# Chat-wide concurrency lock: prevents tapping ANY other button in the same chat while running.
+_CHAT_IN_FLIGHT: Dict[str, Dict[str, Any]] = {}
+# Post-completion mis-tap shield: `(monotonic_ts, short_label)` of last completed mutating action.
+_CHAT_LAST_MUTATION_DONE: Dict[str, Tuple[float, str]] = {}
 
 
 def _repo_bin_dir() -> Path:
@@ -104,6 +116,36 @@ def _run_captured(fn, *args, **kwargs) -> Tuple[int, str]:
     return int(rc or 0), buf.getvalue().strip()
 
 
+def _clean_base_text(raw_text: str, *, strip_tap_prompt: bool = False) -> str:
+    base = str(raw_text or "")
+    if _STATUS_DIVIDER in base:
+        base = base.split(_STATUS_DIVIDER, 1)[0]
+    base = base.rstrip()
+    if strip_tap_prompt and base:
+        lines = base.splitlines()
+        while lines and re.match(r"^\s*Tap\s+[✅🔑⚡📣].*:\s*$", lines[-1]):
+            lines.pop()
+        base = "\n".join(lines).rstrip()
+    return base
+
+
+def _with_status_footer(base_text: str, status_block: str, *, limit: int = 3800) -> str:
+    clean_base = str(base_text or "").rstrip()
+    clean_status = str(status_block or "").strip()
+    if not clean_base:
+        return clean_status[:limit]
+    if not clean_status:
+        return clean_base[:limit]
+    avail = max(120, limit - len(_STATUS_DIVIDER) - len(clean_status))
+    if len(clean_base) > avail:
+        clean_base = clean_base[: avail - 1].rstrip() + "…"
+    return f"{clean_base}{_STATUS_DIVIDER}{clean_status}"
+
+
+def _now_hms() -> str:
+    return time.strftime("%H:%M:%S", time.localtime())
+
+
 def _resolve_confirm_op(hint: str) -> Optional[str]:
     _ensure_bin_on_path()
     import poaswap_exec
@@ -129,6 +171,168 @@ def _resolve_confirm_op(hint: str) -> Optional[str]:
     return ops[-1]
 
 
+def _describe_action(action: str) -> Dict[str, Any]:
+    """Return exact plain-English in-flight descriptions & locking flags for every `psw:*` button."""
+    mutating = action.startswith(_MUTATING_PREFIXES)
+    if action == "psw:noop":
+        return {
+            "short": "Working",
+            "pill": "⏳ Working — please wait...",
+            "working": "⏳ Still working on this step — please wait until it finishes.",
+            "mutating": False,
+        }
+    if action.startswith("psw:confirm:"):
+        hint = action.split(":", 2)[2].strip()
+        try:
+            op = _resolve_confirm_op(hint)
+        except Exception:
+            op = None
+        op_desc = {
+            "sc_swap_take": (
+                "Approving Swap",
+                "⏳ Approving Swap (0 SOL sent)...",
+                "⏳ Approving Swap — Signing SOL payment offline & registering with minepoa.com (0 SOL sent yet). Buttons are locked; please wait...",
+            ),
+            "sc_take_complete": (
+                "Completing Swap",
+                "⏳ Broadcasting payment & claiming...",
+                "⏳ Completing Swap — Verifying seller receipt offline, broadcasting payment ONCE & submitting POA swap-fill. Buttons are locked; please wait...",
+            ),
+            "sol_nonce_init": (
+                "Setting Up Solana Nonce",
+                "⏳ Initializing Solana nonce...",
+                "⏳ Initializing Solana durable nonce slot(s) on-chain (~10–20s). Buttons are locked; please wait...",
+            ),
+            "poaswap_intent_post": (
+                "Publishing Buy Intent",
+                "⏳ Signing & posting RFQ...",
+                "⏳ Publishing Buy Intent (RFQ) — Signing locally & posting to poaswap.io (0 funds locked). Buttons are locked; please wait...",
+            ),
+            "sc_cancels_batch": (
+                "Cancelling Expired Offers",
+                "⏳ Submitting offer cancels...",
+                "⏳ Cancelling Expired Offers — Submitting on-ledger cancels to unlock escrowed POA. Buttons are locked; please wait...",
+            ),
+            "sc_offers_batch": (
+                "Submitting Batch Offers",
+                "⏳ Submitting sell offers...",
+                "⏳ Submitting approved batch sell offers to minepoa.com. Buttons are locked; please wait...",
+            ),
+            "sc_swap_offer": (
+                "Creating Sell Offer",
+                "⏳ Creating sell offer...",
+                "⏳ Signing & submitting POA sell offer to minepoa.com. Buttons are locked; please wait...",
+            ),
+            "sc_chains_batch": (
+                "Updating Chain Links",
+                "⏳ Updating verified chains...",
+                "⏳ Submitting batch verified chain-link updates to minepoa.com. Buttons are locked; please wait...",
+            ),
+            "sc_chains_update": (
+                "Updating Chain Link",
+                "⏳ Updating verified chain...",
+                "⏳ Signing & submitting verified chain-link update to minepoa.com. Buttons are locked; please wait...",
+            ),
+        }
+        short, pill, working = op_desc.get(
+            op or "",
+            (
+                "Checking Approval",
+                "⏳ Checking approval...",
+                "⏳ Checking staged approval status... Buttons are locked; please wait.",
+            ),
+        )
+        return {"short": short, "pill": pill, "working": working, "mutating": True}
+
+    table = {
+        "psw:cancel": (
+            "Cancelling",
+            "⏳ Cancelling...",
+            "⏳ Cancelling pending approval(s) — 0 funds spent. Please wait...",
+        ),
+        "psw:takes_poll": (
+            "Checking Seller Receipts",
+            "⏳ Checking minepoa.com...",
+            "⏳ Checking minepoa.com for seller release receipt(s)...",
+        ),
+        "psw:stage_buy2": (
+            "Staging Best 2 POA",
+            "⏳ Scanning book & staging...",
+            "⏳ Scanning live order book & staging best 2 POA offers (0 funds spent). Please wait...",
+        ),
+        "psw:stage_cancels": (
+            "Scanning Expired Offers",
+            "⏳ Scanning expired offers...",
+            "⏳ Scanning live escrow for expired offers & preparing cancel batch (0 funds spent)...",
+        ),
+        "psw:queue_stop": (
+            "Stopping Wave Queue",
+            "⏳ Stopping wave queue...",
+            "⏳ Stopping multi-wave buy queue...",
+        ),
+        "psw:queue_status": (
+            "Loading Queue Status",
+            "⏳ Loading queue status...",
+            "⏳ Loading multi-wave buy queue status...",
+        ),
+        "psw:book": (
+            "Loading Order Book",
+            "⏳ Fetching live order book...",
+            "⏳ Fetching live order book from poaswap.io...",
+        ),
+        "psw:my_swaps": (
+            "Loading My Swaps",
+            "⏳ Fetching live swaps...",
+            "⏳ Fetching your live offers from minepoa.com...",
+        ),
+        "psw:portfolio": (
+            "Loading POA Balances",
+            "⏳ Fetching POA balances...",
+            "⏳ Fetching live POA wallet balances...",
+        ),
+        "psw:chains": (
+            "Loading Chain Links",
+            "⏳ Checking verified chains...",
+            "⏳ Fetching verified payout chain links from minepoa.com...",
+        ),
+        "psw:balances": (
+            "Loading Crypto Balances",
+            "⏳ Fetching crypto balances...",
+            "⏳ Fetching live Solana/EVM vault balances...",
+        ),
+    }
+    if action in table:
+        short, pill, working = table[action]
+        return {"short": short, "pill": pill, "working": working, "mutating": mutating}
+    if action.startswith("psw:queue_pick:"):
+        return {
+            "short": "Loading Price Caps",
+            "pill": "⏳ Reading live book floor...",
+            "working": "⏳ Reading live order book floor & seller responsiveness...",
+            "mutating": False,
+        }
+    if action.startswith("psw:queue_start:"):
+        return {
+            "short": "Arming Wave Queue",
+            "pill": "⏳ Arming & staging Wave #1...",
+            "working": "⏳ Arming multi-wave buy queue & staging Wave #1 (0 funds spent). Please wait...",
+            "mutating": True,
+        }
+    if action.startswith("psw:stage_rfq:"):
+        return {
+            "short": "Drafting Buy Intent",
+            "pill": "⏳ Drafting Buy Intent...",
+            "working": "⏳ Fetching fresh Buy Intent (RFQ) draft from poaswap.io (0 funds locked)...",
+            "mutating": True,
+        }
+    return {
+        "short": "Working",
+        "pill": "⏳ Working...",
+        "working": "⏳ Processing action... Please wait.",
+        "mutating": mutating,
+    }
+
+
 def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dict[str, Any]:
     """Run a `psw:*` inline action synchronously in a worker thread (zero LLM tokens)."""
     _ensure_bin_on_path()
@@ -136,6 +340,9 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
     import poaswap_cli
     import poaswap_exec
     import poaswap_wallet
+
+    if action == "psw:noop":
+        return {"ok": True, "mode": "noop", "toast": "⏳ Still working — please wait."}
 
     if action == "psw:cancel":
         n = poa_confirm.cancel_all()
@@ -147,8 +354,9 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
         return {
             "ok": True,
             "mode": "edit",
+            "preserve_context": True,
             "toast": "Cancelled — 0 funds spent",
-            "text": f"❌ Cancelled ({n} pending approval(s) cleared — 0 funds spent).",
+            "text": f"❌ Cancelled ({_now_hms()}) — {n} pending approval(s) cleared. 0 funds spent.",
             "inline_rows": None,
         }
 
@@ -159,10 +367,11 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             return {
                 "ok": False,
                 "mode": "edit",
+                "preserve_context": True,
                 "toast": "Approval expired — 0 funds spent",
-                "text": "⌛ That approval expired (0 funds spent). Tap below to stage a fresh action:",
+                "text": f"⌛ Approval Expired ({_now_hms()}) — 0 funds spent.\n• Tap below to stage a fresh quote:",
                 "inline_rows": [
-                    [{"text": "⚡ Buy Cheapest 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+                    [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
                 ],
             }
         rc, out = _run_captured(
@@ -174,6 +383,24 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             parsed = json.loads(out) if out else {}
         except Exception:
             parsed = {}
+
+        # Real authenticated human tap via Telegram CallbackQuery: if hit anti-LLM min-age guard
+        # (<=10s), wait out the remaining seconds smoothly while buttons remain locked and retry once!
+        if rc != 0 and str(parsed.get("code") or "") == "CONFIRM_TOO_FAST":
+            err_msg = str(parsed.get("error") or "")
+            m_wait = re.search(r"\((\d+)s\s*<\s*(\d+)s\)", err_msg)
+            wait_s = (int(m_wait.group(2)) - int(m_wait.group(1)) + 1) if m_wait else 0
+            if 0 < wait_s <= 10:
+                time.sleep(wait_s)
+                rc, out = _run_captured(
+                    poaswap_exec.cmd_confirm_pending,
+                    argparse.Namespace(op=op, delay=0.5, notify=True),
+                )
+                try:
+                    parsed = json.loads(out) if out else {}
+                except Exception:
+                    parsed = {}
+
         if rc != 0:
             code = str(parsed.get("code") or "ERROR")
             err = str(parsed.get("error") or out[:220] or "Action did not complete.")
@@ -182,27 +409,48 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
                     "ok": False,
                     "mode": "restore",
                     "toast": "Wait a few seconds, then tap once to confirm.",
+                    "status_note": f"⏱️ Safety pause ({_now_hms()}) — wait a few seconds, then tap once to confirm.",
                 }
             return {
                 "ok": False,
                 "mode": "edit",
-                "toast": f"Blocked: {code}",
-                "text": f"⚠️ Could not execute ({code}):\n{err[:300]}",
+                "preserve_context": True,
+                "toast": f"Stopped: {code}",
+                "text": f"⚠️ Stopped ({_now_hms()}) — {code}: {err[:260]}\n• No additional funds spent.",
                 "inline_rows": [
-                    [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "⚡ Buy Cheapest 2 POA", "callback_data": "psw:stage_buy2"}],
+                    [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}],
                 ],
             }
-        label_map = {
-            "sol_nonce_init": "✅ Solana durable nonce slots initialized! Tap below to stage your POA buy:",
-            "sc_swap_take": "✅ POA buy order(s) registered (0 SOL sent yet — live progress tracker posted below).",
-            "sc_take_complete": "✅ Payment broadcast & POA swap fill submitted!",
-            "sc_cancels_batch": "✅ Expired offer cancels submitted — escrowed POA is unlocking.",
-            "sc_offers_batch": "✅ Batch sell offers submitted!",
-            "sc_chains_batch": "✅ Batch chain-link updates submitted!",
-            "sc_swap_offer": "✅ Sell offer submitted!",
-            "sc_chains_update": "✅ Verified chains-map update submitted!",
-            "poaswap_intent_post": "✅ Signed Buy Intent (RFQ) published on poaswap.io! Active sellers can now fill you.",
-        }
+
+        ts = _now_hms()
+        if op == "sc_swap_take":
+            reg = int(parsed.get("registered") or 0)
+            tot = int(parsed.get("total") or reg or 1)
+            rdy = int(parsed.get("receipt_ready_now") or 0)
+            if rdy > 0:
+                done_txt = f"✅ Approved ({ts}) — Registered {reg}/{tot} POA buy(s); {rdy} seller receipt(s) already verified!\n• Next: Tap ✅ Complete Swap Take on the message below."
+            else:
+                done_txt = f"✅ Approved ({ts}) — Registered {reg}/{tot} POA buy(s) (0 SOL sent yet).\n• Next: Watch the Live Progress Card below (auto-checks every ~1m). No tap needed right now."
+        elif op == "sc_take_complete":
+            comp = int(parsed.get("completed") or 0)
+            tot = int(parsed.get("total") or comp or 1)
+            done_txt = f"✅ Completed ({ts}) — Payment broadcast & {comp}/{tot} POA swap fill(s) submitted!\n• Next: Watcher tracks settlement automatically."
+        elif op == "sol_nonce_init":
+            done_txt = f"✅ Done ({ts}) — Solana durable nonce slot(s) initialized on-chain.\n• Next: Tap ⚡ Buy Best 2 POA below."
+        elif op == "poaswap_intent_post":
+            done_txt = f"✅ Published ({ts}) — Signed Buy Intent (RFQ) published on poaswap.io (0 funds locked).\n• Next: Active sellers can now fill your intent."
+        elif op == "sc_cancels_batch":
+            sub = int(parsed.get("submitted") or 0)
+            done_txt = f"✅ Submitted ({ts}) — {sub} expired offer cancel(s) sent; escrowed POA is unlocking."
+        else:
+            label_map = {
+                "sc_offers_batch": f"✅ Submitted ({ts}) — Batch sell offers submitted!",
+                "sc_chains_batch": f"✅ Submitted ({ts}) — Batch chain-link updates submitted!",
+                "sc_swap_offer": f"✅ Submitted ({ts}) — Sell offer submitted!",
+                "sc_chains_update": f"✅ Submitted ({ts}) — Verified chains-map update submitted!",
+            }
+            done_txt = label_map.get(op, f"✅ Approved & executed ({ts}).")
+
         next_rows = None
         if op == "sol_nonce_init":
             next_rows = [[{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "💳 Wallet Balances", "callback_data": "psw:balances"}]]
@@ -213,8 +461,9 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
         return {
             "ok": True,
             "mode": "edit",
+            "preserve_context": True,
             "toast": "✅ Done!",
-            "text": label_map.get(op, "✅ Approved & executed."),
+            "text": done_txt,
             "inline_rows": next_rows,
         }
 
@@ -231,7 +480,6 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
                     newly_ready.append(t)
         if newly_ready:
             poaswap_exec._stage_sc_complete_pointer(newly_ready, ttl_s=1800)
-        # Update progress_card.json counter & message_id so background ticks keep editing THIS card!
         p_path = poaswap_exec._sc_progress_card_path()
         meta: Dict[str, Any] = {}
         if p_path.is_file():
@@ -256,7 +504,7 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
                 },
             )
         toast = "⚡ Seller receipt verified!" if newly_ready else ("🔄 Checked — still waiting on seller" if polled else "⏳ Checked <10s ago")
-        return {"ok": True, "mode": "edit", "toast": toast, "text": text, "inline_rows": rows}
+        return {"ok": True, "mode": "edit", "preserve_context": False, "toast": toast, "text": text, "inline_rows": rows}
 
     if action == "psw:stage_buy2":
         rc, out = _run_captured(
@@ -269,14 +517,14 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             ),
         )
         if rc == 0:
-            return {"ok": True, "mode": "toast_only", "toast": "⚡ Staged — approve below!"}
+            return {"ok": True, "mode": "restore", "toast": "⚡ Staged — approve below!", "status_note": f"✅ Staged new POA buy card below ({_now_hms()})."}
         parsed = {}
         try:
             parsed = json.loads(out) if out else {}
         except Exception:
             pass
         if parsed.get("code") == "NONCE_SETUP_STAGED":
-            return {"ok": True, "mode": "toast_only", "toast": "🔧 Nonce setup staged below!"}
+            return {"ok": True, "mode": "restore", "toast": "🔧 Nonce setup staged below!", "status_note": f"🔧 Staged Solana nonce setup below ({_now_hms()})."}
         err = str(parsed.get("error") or out[:220] or "Unable to stage buy.")
         return {"ok": False, "mode": "reply", "toast": "Could not stage buy", "text": f"⚠️ {err}", "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}]]}
 
@@ -314,8 +562,9 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             return {
                 "ok": True,
                 "mode": "edit",
+                "preserve_context": False,
                 "toast": f"🔁 {tgt}-ask wave queue armed!",
-                "text": f"🔁 Armed {tgt}-ask wave queue ({cap_lbl}) — Wave #1 staged below (or waiting for free slot).",
+                "text": f"🔁 Armed ({_now_hms()}) — {tgt}-ask wave queue ({cap_lbl}).\n• Next: Approve Wave #1 on the card below (0 funds spent until approved).",
                 "inline_rows": [[{"text": "📋 Queue Status", "callback_data": "psw:queue_status"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}]],
             }
         return {"ok": False, "mode": "reply", "toast": "Queue start failed", "text": f"⚠️ Could not start wave queue: {out[:200]}", "inline_rows": None}
@@ -336,13 +585,13 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             ),
         )
         if rc == 0:
-            return {"ok": True, "mode": "toast_only", "toast": "📣 Buy Intent staged — tap Approve below!"}
+            return {"ok": True, "mode": "restore", "toast": "📣 Buy Intent staged — tap Approve below!", "status_note": f"📣 Staged Buy Intent (RFQ) card below ({_now_hms()})."}
         return {"ok": False, "mode": "reply", "toast": "Could not stage RFQ", "text": f"⚠️ Could not stage Buy Intent (RFQ): {out[:220]}", "inline_rows": None}
 
     if action == "psw:queue_stop":
         _run_captured(
             poaswap_exec.cmd_sc_buy_queue,
-            argparse.Namespace(start=False, status=False, stop=True, notify=False),
+            argparse.Namespace(pick_price=False, start=False, status=False, stop=True, notify=False),
         )
         q_now = poaswap_exec.load_buy_queue() or {}
         done_n = int(q_now.get("completed_fills") or 0)
@@ -350,8 +599,9 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
         return {
             "ok": True,
             "mode": "edit",
+            "preserve_context": True,
             "toast": "⏹️ Wave queue stopped",
-            "text": f"⏹️ Multi-Wave Buy Queue stopped ({done_n}/{tgt_n} filled). Already-open buys remain tracked.",
+            "text": f"⏹️ Wave Queue Stopped ({_now_hms()}) — {done_n}/{tgt_n} filled. Already-open buys stay tracked.",
             "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}]],
         }
 
@@ -369,7 +619,7 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             ),
         )
         if rc == 0:
-            return {"ok": True, "mode": "toast_only", "toast": "🧹 Cancel batch staged below!"}
+            return {"ok": True, "mode": "restore", "toast": "🧹 Cancel batch staged below!", "status_note": f"🧹 Staged batch cancel card below ({_now_hms()})."}
         return {"ok": False, "mode": "reply", "toast": "No expired offers", "text": "ℹ️ No expired offers found in escrow (or check failed).", "inline_rows": None}
 
     card_cmds = {
@@ -384,7 +634,7 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
         _, txt = _run_captured(fn, ns)
         return {"ok": True, "mode": "reply", "toast": "Updated", "text": txt or "No data.", "inline_rows": None}
 
-    return {"ok": False, "mode": "toast_only", "toast": f"Unknown action: {action}"}
+    return {"ok": False, "mode": "restore", "toast": f"Unknown action: {action}"}
 
 
 def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
@@ -401,64 +651,169 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
             await query.answer("Unauthorized.", show_alert=True)
             raise ApplicationHandlerStop
 
+        if data == "psw:noop":
+            await query.answer("⏳ Still working — wait for the current step to finish.", show_alert=False)
+            raise ApplicationHandlerStop
+
         msg = getattr(query, "message", None)
         cid = str(getattr(msg, "chat_id", "") or getattr(getattr(update, "effective_chat", None), "id", ""))
         mid = int(getattr(msg, "message_id", 0) or 0)
-        key = (cid, mid)
-        if key in _IN_FLIGHT:
-            await query.answer("⏳ Already running...", show_alert=False)
+        info = _describe_action(data)
+
+        # 1. Chat-wide concurrency lock: blocks tapping ANY other button in this chat while running!
+        active_job = _CHAT_IN_FLIGHT.get(cid)
+        if active_job is not None:
+            el = max(1, int(time.monotonic() - float(active_job.get("started_at") or time.monotonic())))
+            await query.answer(
+                f"⏳ Busy ({el}s): {active_job.get('label', 'Action')} — wait for it to finish first!",
+                show_alert=False,
+            )
             raise ApplicationHandlerStop
 
-        _IN_FLIGHT.add(key)
-        orig_markup = getattr(msg, "reply_markup", None) if msg is not None else None
-        try:
-            # Immediately disable buttons on confirm/cancel actions so accidental double-taps cannot double-fire!
-            if data.startswith(("psw:confirm:", "psw:cancel")):
-                await query.answer("⏳ Running...")
-                try:
-                    await query.edit_message_reply_markup(reply_markup=None)
-                except Exception:
-                    pass
-            else:
-                await query.answer("⏳ Working...")
+        # 2. Post-mutation accidental-tap shield: blocks late/queued mutating taps for 2s after completion
+        if info["mutating"] and cid in _CHAT_LAST_MUTATION_DONE:
+            done_ts, prev_lbl = _CHAT_LAST_MUTATION_DONE[cid]
+            if (time.monotonic() - done_ts) < POST_MUTATION_COOLDOWN_S:
+                await query.answer(
+                    f"✅ '{prev_lbl}' just finished — wait 2s before tapping the next button.",
+                    show_alert=False,
+                )
+                raise ApplicationHandlerStop
 
-            res = await asyncio.to_thread(_execute_psw_action, data, message_id=mid if mid else None)
-            mode = res.get("mode") or "toast_only"
-            markup = _to_ptb_markup(res.get("inline_rows"))
-            if mode == "restore" and msg is not None:
-                try:
-                    await query.edit_message_reply_markup(reply_markup=orig_markup)
-                except Exception:
-                    pass
-            elif mode == "edit" and msg is not None:
+        started_mono = time.monotonic()
+        _CHAT_IN_FLIGHT[cid] = {
+            "action": data,
+            "label": info["short"],
+            "message_id": mid,
+            "started_at": started_mono,
+        }
+        orig_text = str(getattr(msg, "text", None) or getattr(msg, "caption", None) or "") if msg is not None else ""
+        orig_markup = getattr(msg, "reply_markup", None) if msg is not None else None
+        base_clean = _clean_base_text(orig_text, strip_tap_prompt=True)
+        edit_lock = asyncio.Lock()
+        done_evt = asyncio.Event()
+        hb_task: Optional[asyncio.Task] = None
+
+        async def _safe_edit(text: str, markup: Any) -> None:
+            if msg is None:
+                return
+            async with edit_lock:
                 try:
                     await query.edit_message_text(
-                        text=str(res.get("text") or "Done."),
+                        text=text[:3800],
                         reply_markup=markup,
                         disable_web_page_preview=True,
                     )
                 except Exception as exc:
                     if "message is not modified" not in str(exc).lower():
-                        await msg.reply_text(
-                            str(res.get("text") or "Done."),
+                        logger.debug("[poaswap-inline] edit_message_text skipped: %s", exc)
+
+        async def _heartbeat() -> None:
+            while not done_evt.is_set():
+                try:
+                    await asyncio.wait_for(done_evt.wait(), timeout=HEARTBEAT_INTERVAL_S)
+                    break
+                except asyncio.TimeoutError:
+                    el = max(1, int(time.monotonic() - started_mono))
+                    hb_pill = _to_ptb_markup([[{"text": f"⏳ {info['short']} ({el}s)...", "callback_data": "psw:noop"}]])
+                    hb_status = f"⏳ {info['short']} ({el}s) — Still in progress; buttons are locked so nothing else fires by accident..."
+                    await _safe_edit(_with_status_footer(base_clean, hb_status), hb_pill)
+
+        try:
+            # 3. Acknowledge immediately AND lock the tapped card with clear in-progress state & pill!
+            try:
+                await query.answer(info["pill"][:180], show_alert=False)
+            except Exception:
+                pass
+            if msg is not None and orig_text:
+                lock_pill = _to_ptb_markup([[{"text": info["pill"], "callback_data": "psw:noop"}]])
+                await _safe_edit(_with_status_footer(base_clean, info["working"]), lock_pill)
+                hb_task = asyncio.create_task(_heartbeat())
+
+            res = await asyncio.to_thread(_execute_psw_action, data, message_id=mid if mid else None)
+            done_evt.set()
+            if hb_task is not None:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except BaseException:
+                    pass
+
+            mode = res.get("mode") or "restore"
+            markup = _to_ptb_markup(res.get("inline_rows"))
+            async with edit_lock:
+                if mode == "restore" and msg is not None:
+                    note = str(res.get("status_note") or "").strip()
+                    restored_txt = _with_status_footer(_clean_base_text(orig_text, strip_tap_prompt=False), note) if note else orig_text
+                    try:
+                        await query.edit_message_text(
+                            text=restored_txt[:3800],
+                            reply_markup=orig_markup,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception:
+                        try:
+                            await query.edit_message_reply_markup(reply_markup=orig_markup)
+                        except Exception:
+                            pass
+                elif mode == "edit" and msg is not None:
+                    final_body = str(res.get("text") or "Done.")
+                    if res.get("preserve_context") and base_clean:
+                        final_txt = _with_status_footer(base_clean, final_body)
+                    else:
+                        final_txt = final_body
+                    try:
+                        await query.edit_message_text(
+                            text=final_txt[:3800],
                             reply_markup=markup,
                             disable_web_page_preview=True,
                         )
-            elif mode == "reply" and msg is not None:
-                await msg.reply_text(
-                    str(res.get("text") or "Done."),
-                    reply_markup=markup,
-                    disable_web_page_preview=True,
-                )
+                    except Exception as exc:
+                        if "message is not modified" not in str(exc).lower():
+                            await msg.reply_text(
+                                final_body[:3800],
+                                reply_markup=markup,
+                                disable_web_page_preview=True,
+                            )
+                elif mode == "reply" and msg is not None:
+                    # Restore original card cleanly (clear temporary working pill/footer) before posting reply below
+                    if orig_text:
+                        try:
+                            await query.edit_message_text(
+                                text=orig_text[:3800],
+                                reply_markup=orig_markup,
+                                disable_web_page_preview=True,
+                            )
+                        except Exception:
+                            pass
+                    await msg.reply_text(
+                        str(res.get("text") or "Done.")[:3800],
+                        reply_markup=markup,
+                        disable_web_page_preview=True,
+                    )
         except Exception as exc:
+            done_evt.set()
+            if hb_task is not None:
+                hb_task.cancel()
             logger.error("[poaswap-inline] Callback %s failed: %s", data, exc, exc_info=True)
             if msg is not None:
+                err_line = f"⚠️ Failed ({_now_hms()}) — {str(exc)[:180]} (buttons restored)."
                 try:
-                    await msg.reply_text(f"⚠️ Action error: {str(exc)[:180]}", disable_web_page_preview=True)
+                    await query.edit_message_text(
+                        text=_with_status_footer(_clean_base_text(orig_text, strip_tap_prompt=False), err_line)[:3800],
+                        reply_markup=orig_markup,
+                        disable_web_page_preview=True,
+                    )
                 except Exception:
-                    pass
+                    try:
+                        await msg.reply_text(err_line, disable_web_page_preview=True)
+                    except Exception:
+                        pass
         finally:
-            _IN_FLIGHT.discard(key)
+            done_evt.set()
+            _CHAT_IN_FLIGHT.pop(cid, None)
+            if info["mutating"]:
+                _CHAT_LAST_MUTATION_DONE[cid] = (time.monotonic(), info["short"])
         raise ApplicationHandlerStop
 
     app.add_handler(CallbackQueryHandler(_on_callback, pattern=r"^psw:"))
