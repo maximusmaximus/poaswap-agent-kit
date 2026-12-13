@@ -1324,6 +1324,34 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     mod._wire_poaswap_telegram(fake_app2, None)
                     self.assertEqual(len(registered), 2)
 
+                    # 7. Config template & setup script MUST persist poaswap-inline in profile config so deploys never disable it!
+                    cfg_txt = (REPO_ROOT / "config" / "config.template.yaml").read_text(encoding="utf-8")
+                    self.assertIn("plugins:", cfg_txt)
+                    self.assertIn("- poaswap-inline", cfg_txt)
+                    setup_txt = (REPO_ROOT / "bin" / "poaswap_agent_setup.sh").read_text(encoding="utf-8")
+                    self.assertIn("$PROFILE_DIR/plugins/poaswap-inline", setup_txt)
+
+                    # 8. If BOTH edit_message_text AND reply_text fail (e.g. PTB ConnectError), HTTP send_inline fallback MUST deliver!
+                    import poaswap_notify
+                    fb_calls: list = []
+
+                    class _BrokenMsg(_FakeMsg):
+                        async def reply_text(self, text, **kw):
+                            raise RuntimeError("PTB ConnectError")
+
+                    class _BrokenQuery(_FakeQuery):
+                        async def edit_message_text(self, text, **kw):
+                            raise RuntimeError("PTB ConnectError")
+
+                    mod._CHAT_IN_FLIGHT.clear()
+                    mod._CHAT_LAST_MUTATION_DONE.clear()
+                    bmsg = _BrokenMsg(123456789, 202, "Card", markup="KB")
+                    bupd = SimpleNamespace(callback_query=_BrokenQuery("psw:book", bmsg), effective_user=SimpleNamespace(id=123456789), effective_chat=SimpleNamespace(id=123456789))
+                    with mock.patch.object(poaswap_notify, "send_inline", side_effect=lambda txt, rows, **kw: fb_calls.append((txt, rows)) or {"ok": True}):
+                        await _call(bupd)
+                    self.assertEqual(len(fb_calls), 1)
+                    self.assertIn("Book card", fb_calls[0][0])
+
                 with mock.patch.object(mod, "_is_authorized", return_value=True), \
                      mock.patch.object(mod, "_execute_psw_action", side_effect=_slow_exec):
                     asyncio.run(_run_scenario())

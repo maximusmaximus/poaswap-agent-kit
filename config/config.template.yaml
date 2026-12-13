@@ -172,6 +172,11 @@ session_reset:
   idle_minutes: 120
   mode: both
 
+plugins:
+  enabled:
+    - poaswap-inline
+  disabled: []
+
 logging:
   level: INFO
   max_size_mb: 5

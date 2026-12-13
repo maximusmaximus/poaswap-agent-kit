@@ -119,10 +119,12 @@ for sk_src in sorted((repo / "skills").iterdir()):
 PYEOF
   rm -f "$PROFILE_DIR/.skills_prompt_snapshot.json"
   if [ -d "$REPO_DIR/hermes_plugin/poaswap-inline" ]; then
-    mkdir -p "$HOME/.hermes/plugins"
+    mkdir -p "$HOME/.hermes/plugins" "$PROFILE_DIR/plugins"
     ln -sfn "$REPO_DIR/hermes_plugin/poaswap-inline" "$HOME/.hermes/plugins/poaswap-inline"
+    ln -sfn "$REPO_DIR/hermes_plugin/poaswap-inline" "$PROFILE_DIR/plugins/poaswap-inline"
     if [ -x "$HERMES_BIN" ]; then
       "$HERMES_BIN" plugins enable poaswap-inline >/dev/null 2>&1 || true
+      HERMES_HOME="$PROFILE_DIR" "$HERMES_BIN" plugins enable poaswap-inline >/dev/null 2>&1 || true
     fi
   fi
 }

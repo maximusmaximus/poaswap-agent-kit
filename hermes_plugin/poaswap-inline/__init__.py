@@ -364,14 +364,16 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
         hint = action.split(":", 2)[2].strip()
         op = _resolve_confirm_op(hint)
         if not op:
+            rfq_cb = poaswap_exec.build_rfq_fallback_callback()
             return {
                 "ok": False,
                 "mode": "edit",
                 "preserve_context": True,
                 "toast": "Approval expired — 0 funds spent",
-                "text": f"⌛ Approval Expired ({_now_hms()}) — 0 funds spent.\n• Tap below to stage a fresh quote:",
+                "text": f"⌛ Approval Expired ({_now_hms()}) — This card's 15m window ran out (0 funds spent).\n• Tap below to stage a fresh wave or post a Buy Intent (RFQ):",
                 "inline_rows": [
-                    [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+                    [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔁 Wave Queue (8 asks)", "callback_data": "psw:queue_pick:8"}],
+                    [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
                 ],
             }
         rc, out = _run_captured(
@@ -740,12 +742,24 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
                     hb_status = f"⏳ {info['short']} ({el}s) — Still in progress; buttons are locked so nothing else fires by accident..."
                     await _safe_edit(_with_status_footer(base_clean, hb_status), hb_pill)
 
+        async def _notify_fallback(text: str, inline_rows: Optional[List[List[Dict[str, str]]]] = None) -> None:
+            """Last-resort delivery via 3-retry poaswap_notify HTTP API when PTB socket fails."""
+            try:
+                _ensure_bin_on_path()
+                import poaswap_notify
+                await asyncio.to_thread(
+                    poaswap_notify.send_inline,
+                    text[:3800],
+                    inline_rows or [],
+                    chat_id=cid or None,
+                )
+            except Exception as fb_exc:
+                logger.error("[poaswap-inline] Fallback send_inline failed: %s", fb_exc)
+
+        logger.warning("[poaswap-inline] Click %s (chat=%s, msg=%s)", data, cid, mid)
         try:
             # 3. Acknowledge immediately AND lock the tapped card with clear in-progress state & pill!
-            try:
-                await query.answer(info["pill"][:180], show_alert=False)
-            except Exception:
-                pass
+            await _safe_answer(query, info["pill"][:180], show_alert=False)
             if msg is not None and orig_text:
                 lock_pill = _to_ptb_markup([[{"text": info["pill"], "callback_data": "psw:noop"}]])
                 await _safe_edit(_with_status_footer(base_clean, info["working"]), lock_pill)
@@ -762,6 +776,7 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
 
             mode = res.get("mode") or "restore"
             markup = _to_ptb_markup(res.get("inline_rows"))
+            logger.warning("[poaswap-inline] Done %s (ok=%s, mode=%s)", data, res.get("ok"), mode)
             async with edit_lock:
                 if mode == "restore" and msg is not None:
                     note = str(res.get("status_note") or "").strip()
@@ -776,7 +791,8 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
                         try:
                             await query.edit_message_reply_markup(reply_markup=orig_markup)
                         except Exception:
-                            pass
+                            if note:
+                                await _notify_fallback(note)
                 elif mode == "edit" and msg is not None:
                     final_body = str(res.get("text") or "Done.")
                     if res.get("preserve_context") and base_clean:
@@ -791,13 +807,16 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
                         )
                     except Exception as exc:
                         if "message is not modified" not in str(exc).lower():
-                            await msg.reply_text(
-                                final_body[:3800],
-                                reply_markup=markup,
-                                disable_web_page_preview=True,
-                            )
+                            logger.warning("[poaswap-inline] edit_message_text failed (%s); sending reply fallback", exc)
+                            try:
+                                await msg.reply_text(
+                                    final_body[:3800],
+                                    reply_markup=markup,
+                                    disable_web_page_preview=True,
+                                )
+                            except Exception:
+                                await _notify_fallback(final_body, res.get("inline_rows"))
                 elif mode == "reply" and msg is not None:
-                    # Restore original card cleanly (clear temporary working pill/footer) before posting reply below
                     if orig_text:
                         try:
                             await query.edit_message_text(
@@ -807,18 +826,22 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
                             )
                         except Exception:
                             pass
-                    await msg.reply_text(
-                        str(res.get("text") or "Done.")[:3800],
-                        reply_markup=markup,
-                        disable_web_page_preview=True,
-                    )
+                    try:
+                        await msg.reply_text(
+                            str(res.get("text") or "Done.")[:3800],
+                            reply_markup=markup,
+                            disable_web_page_preview=True,
+                        )
+                    except Exception as exc:
+                        logger.warning("[poaswap-inline] reply_text failed (%s); using HTTP fallback", exc)
+                        await _notify_fallback(str(res.get("text") or "Done."), res.get("inline_rows"))
         except Exception as exc:
             done_evt.set()
             if hb_task is not None:
                 hb_task.cancel()
             logger.error("[poaswap-inline] Callback %s failed: %s", data, exc, exc_info=True)
+            err_line = f"⚠️ Failed ({_now_hms()}) — {str(exc)[:180]} (buttons restored)."
             if msg is not None:
-                err_line = f"⚠️ Failed ({_now_hms()}) — {str(exc)[:180]} (buttons restored)."
                 try:
                     await query.edit_message_text(
                         text=_with_status_footer(_clean_base_text(orig_text, strip_tap_prompt=False), err_line)[:3800],
@@ -829,7 +852,9 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
                     try:
                         await msg.reply_text(err_line, disable_web_page_preview=True)
                     except Exception:
-                        pass
+                        await _notify_fallback(err_line)
+            else:
+                await _notify_fallback(err_line)
         finally:
             done_evt.set()
             _CHAT_IN_FLIGHT.pop(cid, None)
@@ -838,7 +863,7 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
         raise ApplicationHandlerStop
 
     app.add_handler(CallbackQueryHandler(_on_callback, pattern=r"^psw:"))
-    logger.info("[poaswap-inline] Registered Telegram psw:* inline action buttons handler.")
+    logger.warning("[poaswap-inline] Wired Telegram psw:* inline action handler (adapter=%s).", getattr(adapter, "name", type(adapter).__name__))
 
 
 def register(ctx: Any) -> None:
