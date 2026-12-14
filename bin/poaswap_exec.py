@@ -1799,6 +1799,60 @@ def build_rfq_fallback_callback(
     return f"psw:stage_rfq:{p_clean}:{sz}:{px_s}"[:64]
 
 
+def _summarize_book_sellers(
+    rows_book: List[Dict[str, Any]],
+    *,
+    asset: str = "SOL",
+    max_rows: int = 6,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Group book offers by maker sorted by lowest price, returning mobile-ready ladder lines & stats."""
+    from decimal import Decimal
+
+    def _fmt(v: float) -> str:
+        return format_asset_human(Decimal(f"{v:.6f}"))
+
+    by_maker: Dict[str, Dict[str, Any]] = {}
+    for r in rows_book:
+        m = str(r.get("maker") or "").strip() or "unknown"
+        px = float(r.get("px") or 0)
+        tier = int(r.get("maker_tier") if r.get("maker_tier") is not None else 2)
+        badge = str(r.get("maker_badge") or "").strip()
+        ent = by_maker.get(m)
+        if ent is None:
+            by_maker[m] = {"maker": m, "pxs": [px], "tier": tier, "badge": badge}
+        else:
+            ent["pxs"].append(px)
+            if tier < ent["tier"]:
+                ent["tier"] = tier
+                ent["badge"] = badge
+
+    ordered = sorted(by_maker.values(), key=lambda e: (min(e["pxs"]), e["tier"], -len(e["pxs"])))
+    lines: List[str] = []
+    for ent in ordered[: max(1, int(max_rows))]:
+        lo, hi = min(ent["pxs"]), max(ent["pxs"])
+        px_lbl = _fmt(lo) if abs(hi - lo) < 1e-12 else f"{_fmt(lo)}–{_fmt(hi)}"
+        cnt = len(ent["pxs"])
+        ask_w = "ask" if cnt == 1 else "asks"
+        b_s = f" · {ent['badge']}" if ent["badge"] else ""
+        lines.append(f"  · {px_lbl} {asset}/1M ({cnt} {ask_w}){b_s}")
+    if len(ordered) > max_rows:
+        lines.append(f"  · +{len(ordered) - max_rows} more seller(s)")
+
+    all_pxs = [float(r["px"]) for r in rows_book if float(r.get("px") or 0) > 0]
+    non_afk_rows = [r for r in rows_book if int(r.get("maker_tier") or 0) != 4 and float(r.get("px") or 0) > 0]
+    non_afk_best = min(non_afk_rows, key=lambda r: float(r["px"])) if non_afk_rows else None
+    meta = {
+        "floor_px": min(all_pxs) if all_pxs else None,
+        "non_afk_floor_px": float(non_afk_best["px"]) if non_afk_best else None,
+        "non_afk_badge": str(non_afk_best.get("maker_badge") or "") if non_afk_best else "",
+        "non_afk_ask_count": len(non_afk_rows),
+        "total_makers": len(by_maker),
+        "fast_maker_count": sum(1 for e in by_maker.values() if e["tier"] in (0, 1)),
+        "afk_maker_count": sum(1 for e in by_maker.values() if e["tier"] == 4),
+    }
+    return lines, meta
+
+
 def render_wave_price_picker(
     target_fills: int = 8,
     pair: str = "SOL-solana",
@@ -1807,7 +1861,7 @@ def render_wave_price_picker(
 ) -> Tuple[str, List[List[Dict[str, str]]]]:
     """
     Build a 1-tap inline max-price picker before arming a multi-wave buy queue,
-    computed dynamically from the live order book floor & maker responsiveness stats.
+    computed dynamically from the live order book floor, per-seller ladder & AFK stats.
     """
     from decimal import Decimal
 
@@ -1819,10 +1873,9 @@ def render_wave_price_picker(
         state_dir=state_dir,
     )
     asset = pair.split("-", 1)[0].upper() if "-" in pair else "SOL"
-    unique_makers = {r["maker"] for r in rows_book if r.get("maker")}
-    fast_makers = {r["maker"] for r in rows_book if r.get("maker") and int(r.get("maker_tier") or 9) in (0, 1)}
-    voided_makers = {r["maker"] for r in rows_book if r.get("maker") and int(r.get("maker_tier") or 0) == 4}
-    floor_px = min((float(r["px"]) for r in rows_book if float(r.get("px") or 0) > 0), default=None)
+    seller_lines, s_meta = _summarize_book_sellers(rows_book, asset=asset, max_rows=6)
+    floor_px = s_meta["floor_px"]
+    non_afk_floor = s_meta["non_afk_floor_px"]
 
     def _fmt(v: float) -> str:
         return format_asset_human(Decimal(f"{v:.6f}"))
@@ -1830,32 +1883,49 @@ def render_wave_price_picker(
     if floor_px is not None:
         cap_guard = round(floor_px * MAKER_FAST_PRICE_GUARDRAIL, 6)
         cap_mid = round(floor_px * 1.5, 6)
-        cap_wide = round(floor_px * 2.0, 6)
         mkt_line = (
             f"• Live floor: {_fmt(floor_px)} {asset}/1M · {len(rows_book)} open ask(s) across "
-            f"{len(unique_makers)} seller(s) ({len(fast_makers)} proven fast · {len(voided_makers)} unresponsive/AFK)"
+            f"{s_meta['total_makers']} seller(s) ({s_meta['fast_maker_count']} proven fast · {s_meta['afk_maker_count']} AFK)"
         )
+        ladder_block = "• Live Sellers:\n" + "\n".join(seller_lines) + "\n"
     else:
-        cap_guard, cap_mid, cap_wide = 0.00375, 0.0045, 0.006
+        cap_guard, cap_mid = 0.00375, 0.0045
         mkt_line = f"• Live book: no open {pair} asks right now (queue will auto-stage once asks appear)"
+        ladder_block = ""
 
     rfq_sz = max(100, min(5_000_000, tgt * 1_000_000))
     rfq_cb = build_rfq_fallback_callback(pair=pair, poa_size=rfq_sz, max_price=cap_mid)
+
+    # If a non-AFK seller sits reasonably close above cap_mid (<= 2.5x floor), offer a 1-tap cap right at their price!
+    if (
+        floor_px is not None
+        and non_afk_floor is not None
+        and non_afk_floor > cap_mid + 1e-12
+        and non_afk_floor <= floor_px * SKIP_AFK_PRICE_JUMP_GUARD + 1e-12
+    ):
+        alt_btn = {"text": f"🎯 Skip AFK <= {_fmt(non_afk_floor)}", "callback_data": f"psw:queue_start:{tgt}:{_fmt(non_afk_floor)}:skip_afk"}
+    else:
+        alt_btn = {"text": f"⚡ All <= {_fmt(cap_guard)}", "callback_data": f"psw:queue_start:{tgt}:auto"}
+
     text = (
         f"🔁 Start {tgt}-Ask Wave Queue ({pair})\n"
         f"{mkt_line}\n"
-        f"• Pick your max price cap (each 2-offer wave still asks for 1-tap ✅ Approve Swap), or post a Buy Intent (RFQ) so active sellers fill you:"
+        f"{ladder_block}"
+        f"• Pick a Skip-AFK cap (auto-waits for active sellers <= cap; every 2-offer wave still asks for ✅ Approve Swap), or post an RFQ:"
     )
     inline_rows = [
         [
-            {"text": f"⚡ Floor Guard (<= {_fmt(cap_guard)})", "callback_data": f"psw:queue_start:{tgt}:auto"},
-            {"text": f"🎯 <= {_fmt(cap_mid)} {asset}/1M", "callback_data": f"psw:queue_start:{tgt}:{_fmt(cap_mid)}"},
+            {"text": f"🛡️ Skip AFK <= {_fmt(cap_guard)}", "callback_data": f"psw:queue_start:{tgt}:{_fmt(cap_guard)}:skip_afk"},
+            {"text": f"🛡️ Skip AFK <= {_fmt(cap_mid)}", "callback_data": f"psw:queue_start:{tgt}:{_fmt(cap_mid)}:skip_afk"},
         ],
         [
-            {"text": f"📈 <= {_fmt(cap_wide)} {asset}/1M", "callback_data": f"psw:queue_start:{tgt}:{_fmt(cap_wide)}"},
+            alt_btn,
             {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb},
         ],
-        [{"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [
+            {"text": "⏭️ Skip AFK Now (2)", "callback_data": "psw:stage_buy2_skip_afk"},
+            {"text": "❌ Cancel", "callback_data": "psw:cancel"},
+        ],
     ]
     return text, inline_rows
 
@@ -1876,7 +1946,7 @@ def render_buy_queue_card(
         )
         rows = [
             [{"text": "🔁 Start 8-Ask Wave Queue", "callback_data": "psw:queue_pick:8"}, {"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}],
-            [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback()}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+            [{"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback()}],
         ]
         return text, rows
 
@@ -1887,15 +1957,21 @@ def render_buy_queue_card(
     max_px = q.get("max_price")
     px_s = f"<= {max_px}/1M POA" if max_px is not None else "market floor (<= 1.25x fast-maker guardrail)"
     mode_s = "fast-maker priority" if q.get("prefer_fast_makers", True) else "cheapest-only"
+    skip_s = " · 🛡️ Skip AFK ON" if q.get("skip_afk") else ""
     open_n = sum(
         1 for t in (takes or [])
         if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")
     )
+    next_note = (
+        "• Auto-stages 2-offer waves from non-AFK sellers <= cap for your ✅ Approve Swap as soon as one appears."
+        if q.get("skip_afk")
+        else "• Next wave auto-stages for your ✅ Approve Swap as soon as a slot frees."
+    )
     text = (
         f"🔁 Multi-Wave Buy Queue — Active ({done_n}/{tgt_n} filled · {rem_n} left)\n"
         f"• Pair: {pair} · Cap: {px_s}\n"
-        f"• Selection: {mode_s} · Wave size: {int(q.get('wave_size') or 2)} (open takes: {open_n}/2)\n"
-        f"• Next wave auto-stages for your ✅ Approve Swap as soon as a slot frees."
+        f"• Selection: {mode_s}{skip_s} · Wave size: {int(q.get('wave_size') or 2)} (open takes: {open_n}/2)\n"
+        f"{next_note}"
     )
     rows = [
         [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
@@ -2083,6 +2159,7 @@ def _fetch_minepoa_chain_id() -> str:
 
 
 MAKER_FAST_PRICE_GUARDRAIL = 1.25
+SKIP_AFK_PRICE_JUMP_GUARD = 2.5
 
 
 def _fetch_recent_fill_makers(pair: str = "SOL-solana", lookback_s: int = 7 * 86400) -> Dict[str, int]:
@@ -2311,6 +2388,7 @@ def _pick_uncontested_book_offers_detailed(
     exclude_makers: Optional[set] = None,
     prefer_fast_makers: bool = True,
     include_voided_makers: bool = False,
+    skip_afk_makers: bool = False,
     state_dir: Optional[Path] = None,
     live_swaps_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
@@ -2353,8 +2431,6 @@ def _pick_uncontested_book_offers_detailed(
     if not eligible:
         return []
 
-    floor_px = min(x[0] for x in eligible)
-    promote_cap = float(max_price) if max_price is not None else (floor_px * MAKER_FAST_PRICE_GUARDRAIL)
     recent_fill_makers = _fetch_recent_fill_makers(pair) if prefer_fast_makers else {}
     local_voids = _local_voided_makers(hours=72, state_dir=state_dir)
     if live_swaps_map is None:
@@ -2370,7 +2446,7 @@ def _pick_uncontested_book_offers_detailed(
         and (now_s_v - int(t.get("voided_at") or t.get("updated_at") or 0)) <= 72 * 3600
     }
 
-    scored: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    enriched: List[Tuple[float, str, str, int, int, str, Dict[str, Any]]] = []
     for px, oid, maker_addr, ask in eligible:
         tier, med_rank, badge, meta = _score_maker_responsiveness(
             ask,
@@ -2379,10 +2455,26 @@ def _pick_uncontested_book_offers_detailed(
             minepoa_maker_takes=minepoa_maker_takes,
             ignore_local_voids=include_voided_makers,
         )
+        if skip_afk_makers and not include_voided_makers and tier == 4:
+            continue
+        enriched.append((px, oid, maker_addr, tier, med_rank, badge, meta))
+
+    if not enriched:
+        return []
+
+    floor_px = min(x[0] for x in enriched)
+    promote_cap = float(max_price) if max_price is not None else (floor_px * MAKER_FAST_PRICE_GUARDRAIL)
+
+    scored: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    for px, oid, maker_addr, tier, med_rank, badge, meta in enriched:
         oid_void_pen = 1 if oid in recent_voided_oids else 0
         if prefer_fast_makers:
-            price_bucket = 0 if (px <= promote_cap + 1e-12) else 1
-            sort_key: Tuple[Any, ...] = (price_bucket, tier, med_rank, px, oid_void_pen, oid)
+            if px <= promote_cap + 1e-12:
+                # Within guardrail / explicit cap: rank fast responsive makers first!
+                sort_key: Tuple[Any, ...] = (0, tier, med_rank, px, oid_void_pen, oid)
+            else:
+                # Above guardrail: NEVER jump to a 3,333x outlier ahead of cheaper asks — rank by price first!
+                sort_key = (1, px, tier, med_rank, oid_void_pen, oid)
         else:
             sort_key = (px, tier, med_rank, oid_void_pen, oid)
         scored.append(
@@ -2759,6 +2851,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     picked_meta: Dict[str, Dict[str, Any]] = {}
     prefer_fast = not bool(getattr(args, "cheapest_only", False))
     include_voided = bool(getattr(args, "include_voided_makers", False))
+    skip_afk = bool(getattr(args, "skip_afk", False))
     excl_makers_raw = str(getattr(args, "exclude_maker", None) or "")
     excl_makers = {x.strip().lower() for x in excl_makers_raw.split(",") if x.strip()}
 
@@ -2794,16 +2887,107 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         c_swaps, shared_swaps_map = _fetch_live_swaps_by_id(attempts=3, timeout=8.0)
         inspect_ctx["swaps_map"] = shared_swaps_map
         inspect_ctx["swaps_code"] = c_swaps
-        detailed = _pick_uncontested_book_offers_detailed(
-            pair,
-            cnt,
-            max_price=max_px,
-            exclude_ids=used_offer_ids,
-            exclude_makers=excl_makers,
-            prefer_fast_makers=prefer_fast,
-            include_voided_makers=include_voided,
-            live_swaps_map=shared_swaps_map,
-        )
+        if skip_afk:
+            all_book = _pick_uncontested_book_offers_detailed(
+                pair,
+                50,
+                max_price=None,
+                exclude_ids=used_offer_ids,
+                exclude_makers=excl_makers,
+                prefer_fast_makers=prefer_fast,
+                include_voided_makers=include_voided,
+                skip_afk_makers=False,
+                live_swaps_map=shared_swaps_map,
+            )
+            overall_floor = min((float(r["px"]) for r in all_book if float(r.get("px") or 0) > 0), default=None)
+            non_afk_all = _pick_uncontested_book_offers_detailed(
+                pair,
+                50,
+                max_price=max_px,
+                exclude_ids=used_offer_ids,
+                exclude_makers=excl_makers,
+                prefer_fast_makers=prefer_fast,
+                include_voided_makers=include_voided,
+                skip_afk_makers=True,
+                live_swaps_map=shared_swaps_map,
+            )
+            asset_lbl = pair.split("-", 1)[0].upper() if "-" in pair else "SOL"
+            if not non_afk_all:
+                non_afk_any = _pick_uncontested_book_offers_detailed(
+                    pair,
+                    50,
+                    max_price=None,
+                    exclude_ids=used_offer_ids,
+                    exclude_makers=excl_makers,
+                    prefer_fast_makers=prefer_fast,
+                    include_voided_makers=include_voided,
+                    skip_afk_makers=True,
+                    live_swaps_map=shared_swaps_map,
+                )
+                nxt = non_afk_any[0] if non_afk_any else None
+                nxt_px = float(nxt["px"]) if nxt else None
+                fair_cap = round((overall_floor or 0.003) * 1.5, 6)
+                cap_txt = f" <= {max_px} {asset_lbl}/1M" if max_px is not None else ""
+                nxt_txt = f" Next non-AFK seller starts at {format_asset_human(Decimal(f'{nxt_px:.6f}'))} {asset_lbl}/1M ({nxt.get('maker_badge') or 'unproven'})." if nxt_px is not None else " All live sellers are currently AFK."
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "code": "NO_NON_AFK_OFFERS",
+                            "pair": pair,
+                            "overall_floor": overall_floor,
+                            "max_price": max_px,
+                            "fair_cap": fair_cap,
+                            "next_non_afk_px": nxt_px,
+                            "next_non_afk_badge": (nxt.get("maker_badge") if nxt else None),
+                            "error": f"No non-AFK sellers found on {pair}{cap_txt}.{nxt_txt}",
+                        },
+                        indent=2,
+                    )
+                )
+                return 2
+            best_na = non_afk_all[0]
+            best_na_px = float(best_na["px"])
+            # Guard against surprise 10x–3,333x jump when --skip-afk is tapped without an explicit --max-price!
+            if max_px is None and overall_floor and best_na_px > overall_floor * SKIP_AFK_PRICE_JUMP_GUARD + 1e-12:
+                mult = round(best_na_px / overall_floor, 1)
+                fair_cap = round(overall_floor * 1.5, 6)
+                fl_s = format_asset_human(Decimal(f"{overall_floor:.6f}"))
+                na_s = format_asset_human(Decimal(f"{best_na_px:.6f}"))
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "code": "NON_AFK_PRICE_JUMP",
+                            "pair": pair,
+                            "overall_floor": overall_floor,
+                            "next_non_afk_px": best_na_px,
+                            "next_non_afk_badge": best_na.get("maker_badge") or "",
+                            "multiplier": mult,
+                            "fair_cap": fair_cap,
+                            "error": (
+                                f"Skipped AFK floor ({fl_s} {asset_lbl}/1M), but the cheapest non-AFK ask jumps "
+                                f"{mult}x to {na_s} {asset_lbl}/1M ({best_na.get('maker_badge') or 'unproven'}). "
+                                f"Refused to stage an overpriced buy — post a Buy Intent (RFQ) or arm a Skip-AFK Wave Queue <= {format_asset_human(Decimal(f'{fair_cap:.6f}'))}!"
+                            ),
+                        },
+                        indent=2,
+                    )
+                )
+                return 2
+            detailed = non_afk_all[:cnt]
+        else:
+            detailed = _pick_uncontested_book_offers_detailed(
+                pair,
+                cnt,
+                max_price=max_px,
+                exclude_ids=used_offer_ids,
+                exclude_makers=excl_makers,
+                prefer_fast_makers=prefer_fast,
+                include_voided_makers=include_voided,
+                skip_afk_makers=False,
+                live_swaps_map=shared_swaps_map,
+            )
         req_offers = [str(r["offer_id"]) for r in detailed]
         picked_meta = {str(r["offer_id"]): r for r in detailed}
         if not req_offers:
@@ -3051,8 +3235,19 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 rfq_poa = max(100, min(5_000_000, int(total_poa_m // 1_000_000) or 2_000_000))
                 avg_px = float((total_want_dec * Decimal(1_000_000)) / (Decimal(total_poa_m) / Decimal(1_000_000))) if total_poa_m > 0 else 0.0045
                 rfq_cap = round(max(avg_px * 1.15, 0.0035), 6)
-                rfq_hint = "• Tip: These sellers have 0 signed fills or ignored prior takes — tap 📣 Post Buy Intent (RFQ) so active sellers fill you!\n"
-                extra_rows = [[{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback(pair=pair_s, poa_size=rfq_poa, max_price=rfq_cap)}]]
+                rfq_cb = build_rfq_fallback_callback(pair=pair_s, poa_size=rfq_poa, max_price=rfq_cap)
+                if not skip_afk:
+                    rfq_hint = "• Tip: These sellers have 0 signed fills or ignored prior takes — tap ⏭️ Skip AFK Sellers or 📣 Post Buy Intent (RFQ) so active sellers fill you!\n"
+                    extra_rows = [[
+                        {"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"},
+                        {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb},
+                    ]]
+                else:
+                    rfq_hint = "• Tip: These non-AFK sellers still have 0 fills — or tap 📣 Post Buy Intent (RFQ) so active sellers fill you!\n"
+                    extra_rows = [[
+                        {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb},
+                        {"text": "📊 Live Sellers", "callback_data": "psw:queue_pick:8"},
+                    ]]
             tg_res = send_preset(
                 preset_name,
                 text=(
@@ -3615,6 +3810,7 @@ def maybe_prompt_next_buy_wave(
         cheapest_only=not bool(q.get("prefer_fast_makers", True)),
         exclude_maker=",".join(str(x) for x in excl_list if x) or None,
         include_voided_makers=False,
+        skip_afk=bool(q.get("skip_afk", False)),
         wave_context=f"Wave #{next_wave_num} · {done}/{tgt} filled",
         dry_run=True,
         confirm=None,
@@ -3701,6 +3897,7 @@ def cmd_sc_buy_queue(args: argparse.Namespace) -> int:
             "from_crypto": getattr(args, "from_crypto", None),
             "wave_size": wsize,
             "prefer_fast_makers": not bool(getattr(args, "cheapest_only", False)),
+            "skip_afk": bool(getattr(args, "skip_afk", False)),
             "exclude_makers": excl_makers,
             "last_prompt_at": 0,
             "waves_staged": 0,
@@ -4374,6 +4571,7 @@ def main() -> int:
     p_sct.add_argument("--cheapest-only", action="store_true", help="Ignore maker responsiveness ranking and pick strictly lowest price")
     p_sct.add_argument("--exclude-maker", default=None, help="Comma-separated maker PoA address(es) or prefixes to skip")
     p_sct.add_argument("--include-voided-makers", action="store_true", help="Do not penalize makers whose takes recently timed out")
+    p_sct.add_argument("--skip-afk", action="store_true", help="Exclude unresponsive/AFK tier-4 makers (refuses >2.5x floor jump unless --max-price is set)")
     p_sct.add_argument("--wallet", default=None, help="Receiving PoA wallet alias (default k01)")
     p_sct.add_argument("--from-crypto", default=None, help="Paying crypto wallet alias (default sol-main / evm-main)")
     p_sct.add_argument("--nonce-slot", type=int, default=None, help="Explicit Solana durable nonce slot (0..9)")
@@ -4405,6 +4603,7 @@ def main() -> int:
     p_sbq.add_argument("--wallet", default=None, help="Receiving PoA wallet alias (default k01)")
     p_sbq.add_argument("--from-crypto", default=None, help="Paying crypto wallet alias (default sol-main)")
     p_sbq.add_argument("--cheapest-only", action="store_true", help="Pick strictly cheapest asks instead of preferring fast makers")
+    p_sbq.add_argument("--skip-afk", action="store_true", help="Automatically skip 🔴 AFK tier-4 makers up to --max-price")
     p_sbq.add_argument("--exclude-maker", default=None, help="Comma-separated maker address(es) to exclude")
     p_sbq.add_argument("--card", action="store_true")
     p_sbq.add_argument("--notify", action="store_true")

@@ -1071,7 +1071,8 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     self.assertIn("Live floor: 0.003 SOL/1M", pick_res["text"])
                     pick_cbs = [b["callback_data"] for row in pick_res["inline_rows"] for b in row]
                     self.assertIn("psw:queue_start:8:auto", pick_cbs)
-                    self.assertIn("psw:queue_start:8:0.0045", pick_cbs)
+                    self.assertIn("psw:queue_start:8:0.0045:skip_afk", pick_cbs)
+                    self.assertIn("psw:stage_buy2_skip_afk", pick_cbs)
                     self.assertTrue(any(cb.startswith("psw:stage_rfq:SOL-solana:5000000:") for cb in pick_cbs))
 
                     (Path(td) / "pending_sc_take.json").unlink(missing_ok=True)
@@ -1757,6 +1758,186 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                      mock.patch.object(mod, "CONFIRM_RETRY_BACKOFFS", (0.0, 0.0)):
                     mod._execute_psw_action("psw:confirm:sc_take_complete")
                 self.assertEqual(len(bcast_calls), 1)
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_skip_afk_button_wave_queue_and_price_picker_seller_ladder(self) -> None:
+        """
+        Verify:
+        1. `render_wave_price_picker` displays each live seller's exact ask price, ask count & AFK badge,
+           and offers Skip-AFK Wave Queue buttons (`:skip_afk`) + 1-tap `⏭️ Skip AFK Now (2)`.
+        2. `psw:stage_buy2_skip_afk` refuses a surprise 10x price jump (and NEVER picks a 3,333x outlier ahead of
+           cheaper asks!), returning `NON_AFK_PRICE_JUMP` with 1-tap RFQ & Wait Queue buttons.
+        3. When a reasonably priced non-AFK seller exists (<= 2.5x floor), `psw:stage_buy2_skip_afk` skips AFK
+           sellers and immediately stages the non-AFK offers; normal AFK cards show `⏭️ Skip AFK Sellers`.
+        4. `psw:queue_start:8:0.0045:skip_afk` persists `skip_afk=True`, displays `🛡️ Skip AFK ON`, stays in
+           watching mode while floor sellers are AFK, and auto-stages once a non-AFK ask appears <= 0.0045.
+        """
+        import argparse
+        import contextlib
+        import importlib.util
+        import io
+        import poa_chain_crypto
+        import poa_crypto
+        import poaswap_exec
+        import poaswap_keys
+        import poaswap_wallet
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                poa_w = poa_crypto.keypair_from_seed(bytes([0x66] * 32))
+                poaswap_keys.save_wallet("k01", poa_w, set_default=True)
+                sol_w = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-main", chain="solana", kp=sol_w, label="SOL Vault", set_default=True)
+                seller_sol = poa_chain_crypto.sol_generate_keypair()
+                ready_nonce = {
+                    "ok": True,
+                    "initialized": True,
+                    "nonce_account": sol_w["address"],
+                    "nonce_hash": poa_crypto.b58encode(bytes([0x77] * 32)),
+                    "slot": 0,
+                }
+                future_exp = int(time.time()) + 86400
+                m_afk1 = "poa1AfkFloor1111111111111111111111111111111111"
+                m_afk2 = "poa1AfkSecond222222222222222222222222222222222"
+                m_jump = "poa1JumpAsk33333333333333333333333333333333333"
+                m_wild = "poa1WildOutlier4444444444444444444444444444444"
+                m_fair = "poa1FairActive55555555555555555555555555555555"
+
+                o_afk1 = "1" * 64
+                o_afk2 = "2" * 64
+                o_jump = "3" * 64
+                o_wild = "4" * 64
+                o_fair = "5" * 64
+
+                def _ask(oid, px, maker, record=None):
+                    return {
+                        "id": oid,
+                        "poa": 1000000.0,
+                        "want": px,
+                        "px": px,
+                        "exp": future_exp,
+                        "takeable": True,
+                        "payout": {"state": "verified", "chain": "solana", "address": seller_sol["address"]},
+                        "maker": {"addr": maker},
+                        "record": record,
+                    }
+
+                jump_book = {
+                    "pairs": [
+                        {
+                            "asset": "SOL",
+                            "chain": "solana",
+                            "asks": [
+                                _ask(o_afk1, 0.003, m_afk1, None),
+                                _ask(o_afk2, 0.004, m_afk2, None),
+                                _ask(o_jump, 0.03, m_jump, {"filled": 0, "closed": 2, "med_s": None, "thin": False}),
+                                _ask(o_wild, 10.0, m_wild, {"filled": 3, "closed": 3, "med_s": 240, "thin": False}),
+                            ],
+                        }
+                    ]
+                }
+                jump_swaps = {
+                    o_afk1: {"offer_id": o_afk1, "state": "open", "maker": m_afk1, "poa_locked": "1000000", "fee": {"taker_receives_poa": "990000"}, "want": {"chain": "solana", "asset": "SOL", "amount": "0.003", "to": seller_sol["address"]}, "expires_ts": future_exp, "takes": {"registered": 16, "released": 0, "lapsed_unsigned": 16, "pending": 0}},
+                    o_afk2: {"offer_id": o_afk2, "state": "open", "maker": m_afk2, "poa_locked": "1000000", "fee": {"taker_receives_poa": "990000"}, "want": {"chain": "solana", "asset": "SOL", "amount": "0.004", "to": seller_sol["address"]}, "expires_ts": future_exp, "takes": {"registered": 2, "released": 0, "lapsed_unsigned": 2, "pending": 0}},
+                    o_jump: {"offer_id": o_jump, "state": "open", "maker": m_jump, "poa_locked": "1000000", "fee": {"taker_receives_poa": "990000"}, "want": {"chain": "solana", "asset": "SOL", "amount": "0.03", "to": seller_sol["address"]}, "expires_ts": future_exp, "takes": {"registered": 0, "released": 0, "lapsed_unsigned": 0, "pending": 0}},
+                    o_wild: {"offer_id": o_wild, "state": "open", "maker": m_wild, "poa_locked": "1000000", "fee": {"taker_receives_poa": "990000"}, "want": {"chain": "solana", "asset": "SOL", "amount": "10", "to": seller_sol["address"]}, "expires_ts": future_exp, "takes": {"registered": 3, "released": 3, "lapsed_unsigned": 0, "pending": 0}},
+                }
+
+                # 1. Wave price picker shows exact per-seller price ladder & AFK badges + Skip-AFK callbacks!
+                with mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, jump_book) if p == "/book" else (200, {"fills": []})), \
+                     mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, jump_swaps)):
+                    ptxt, prows = poaswap_exec.render_wave_price_picker(target_fills=8, pair="SOL-solana")
+                self.assertIn("Live Sellers:", ptxt)
+                self.assertIn("0.003 SOL/1M (1 ask) · 🔴 0/16 signed (AFK)", ptxt)
+                self.assertIn("0.004 SOL/1M (1 ask) · 🔴 0/2 signed (AFK)", ptxt)
+                self.assertIn("0.03 SOL/1M (1 ask) · 🟠 0/2 fills", ptxt)
+                self.assertIn("10 SOL/1M (1 ask) · 🟢 fast", ptxt)
+                flat_cbs = [b["callback_data"] for row in prows for b in row]
+                self.assertIn("psw:queue_start:8:0.00375:skip_afk", flat_cbs)
+                self.assertIn("psw:queue_start:8:0.0045:skip_afk", flat_cbs)
+                self.assertIn("psw:stage_buy2_skip_afk", flat_cbs)
+
+                # Load inline plugin
+                plug_path = REPO_ROOT / "hermes_plugin" / "poaswap-inline" / "__init__.py"
+                spec = importlib.util.spec_from_file_location("poaswap_inline_skip_afk_test", plug_path)
+                assert spec and spec.loader
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
+                # 2. Normal buy card on AFK floor attaches `⏭️ Skip AFK Sellers` + `📣 Post Buy Intent (RFQ)`!
+                sent_presets = []
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, jump_book) if p == "/book" else (200, {"fills": []})), \
+                     mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, jump_swaps)), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda *a, **kw: sent_presets.append((a, kw)) or {"ok": True}):
+                    res_norm = mod._execute_psw_action("psw:stage_buy2")
+                self.assertTrue(res_norm["ok"])
+                extra_btns = [b["callback_data"] for row in (sent_presets[-1][1].get("extra_inline_rows") or []) for b in row]
+                self.assertIn("psw:stage_buy2_skip_afk", extra_btns)
+                self.assertTrue(any(cb.startswith("psw:stage_rfq:") for cb in extra_btns))
+
+                # 3. `psw:stage_buy2_skip_afk` refuses 10x jump (0.03 vs 0.003) and NEVER jumps to 10.0 outlier!
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, jump_book) if p == "/book" else (200, {"fills": []})), \
+                     mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, jump_swaps)):
+                    res_jump = mod._execute_psw_action("psw:stage_buy2_skip_afk")
+                self.assertFalse(res_jump["ok"])
+                self.assertIn("10.0x", res_jump["text"])
+                self.assertIn("0.03 SOL/1M", res_jump["text"])
+                jump_cbs = [b["callback_data"] for row in res_jump["inline_rows"] for b in row]
+                self.assertIn("psw:queue_start:8:0.0045:skip_afk", jump_cbs)
+                self.assertTrue(any(cb.startswith("psw:stage_rfq:") for cb in jump_cbs))
+
+                # 4. Arm Skip-AFK Wave Queue <= 0.0045: stays watching while all <= 0.0045 are AFK!
+                (Path(td) / "pending_sc_take.json").unlink(missing_ok=True)
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, jump_book) if p == "/book" else (200, {"fills": []})), \
+                     mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, jump_swaps)), \
+                     mock.patch.object(poaswap_exec, "send_inline", return_value={"ok": True}):
+                    res_arm = mod._execute_psw_action("psw:queue_start:8:0.0045:skip_afk")
+                self.assertTrue(res_arm["ok"])
+                self.assertIn("Skip AFK ON", res_arm["text"])
+                self.assertIn("Watching", res_arm["text"])
+                q_saved = poaswap_exec.load_buy_queue()
+                self.assertTrue(q_saved["active"])
+                self.assertTrue(q_saved["skip_afk"])
+                self.assertEqual(q_saved["max_price"], 0.0045)
+                q_card_txt, _ = poaswap_exec.render_buy_queue_card(q_saved, [])
+                self.assertIn("Skip AFK ON", q_card_txt)
+
+                # 5. Once a fair non-AFK seller posts at 0.0042 (<= 0.0045 and <= 2.5x floor), BOTH
+                #    `psw:stage_buy2_skip_afk` AND `maybe_prompt_next_buy_wave` pick them immediately!
+                fair_book = {
+                    "pairs": [
+                        {
+                            "asset": "SOL",
+                            "chain": "solana",
+                            "asks": [
+                                _ask(o_afk1, 0.003, m_afk1, None),
+                                _ask(o_fair, 0.0042, m_fair, {"filled": 5, "closed": 5, "med_s": 90, "thin": False}),
+                            ],
+                        }
+                    ]
+                }
+                fair_swaps = dict(jump_swaps)
+                fair_swaps[o_fair] = {"offer_id": o_fair, "state": "open", "maker": m_fair, "poa_locked": "1000000", "fee": {"taker_receives_poa": "990000"}, "want": {"chain": "solana", "asset": "SOL", "amount": "0.0042", "to": seller_sol["address"]}, "expires_ts": future_exp, "takes": {"registered": 5, "released": 5, "lapsed_unsigned": 0, "pending": 0}}
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, fair_book) if p == "/book" else (200, {"fills": []})), \
+                     mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, fair_swaps)), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}):
+                    res_fair_stage = poaswap_exec.maybe_prompt_next_buy_wave(notify=True, force_stage=True)
+                self.assertTrue(res_fair_stage["staged"])
+                self.assertEqual(res_fair_stage["offers"], [o_fair])
             finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)

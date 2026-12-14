@@ -265,6 +265,11 @@ def _describe_action(action: str) -> Dict[str, Any]:
             "⏳ Scanning book & staging...",
             "⏳ Scanning live order book & staging best 2 POA offers (0 funds spent). Please wait...",
         ),
+        "psw:stage_buy2_skip_afk": (
+            "Skipping AFK Sellers",
+            "⏳ Finding non-AFK sellers...",
+            "⏳ Scanning live order book for non-AFK sellers (0 funds spent). Please wait...",
+        ),
         "psw:stage_cancels": (
             "Scanning Expired Offers",
             "⏳ Scanning expired offers...",
@@ -624,26 +629,46 @@ def _execute_psw_action(
         toast = "⚡ Seller receipt verified!" if newly_ready else ("🔄 Checked — still waiting on seller" if polled else "⏳ Checked <10s ago")
         return {"ok": True, "mode": "edit", "preserve_context": False, "toast": toast, "text": text, "inline_rows": rows}
 
-    if action == "psw:stage_buy2":
+    if action in ("psw:stage_buy2", "psw:stage_buy2_skip_afk"):
+        skip_afk_now = action == "psw:stage_buy2_skip_afk"
         rc, out = _run_captured(
             poaswap_exec.cmd_sc_swap_take,
             argparse.Namespace(
                 offer=None, auto=True, pair="SOL-solana", count=2, max_price=None,
                 cheapest_only=False, exclude_maker=None, include_voided_makers=False,
+                skip_afk=skip_afk_now,
                 wallet=None, from_crypto=None, nonce_slot=None, allow_recent_blockhash=False,
                 dry_run=True, confirm=None, notify=True,
             ),
         )
         if rc == 0:
-            return {"ok": True, "mode": "restore", "toast": "⚡ Staged — approve below!", "status_note": f"✅ Staged new POA buy card below ({_now_hms()})."}
+            lbl_ok = "non-AFK POA buy" if skip_afk_now else "new POA buy"
+            return {"ok": True, "mode": "restore", "toast": "⚡ Staged — approve below!", "status_note": f"✅ Staged {lbl_ok} card below ({_now_hms()})."}
         parsed = {}
         try:
             parsed = json.loads(out) if out else {}
         except Exception:
             pass
-        if parsed.get("code") == "NONCE_SETUP_STAGED":
+        code_st = str(parsed.get("code") or "")
+        if code_st == "NONCE_SETUP_STAGED":
             return {"ok": True, "mode": "restore", "toast": "🔧 Nonce setup staged below!", "status_note": f"🔧 Staged Solana nonce setup below ({_now_hms()})."}
-        err = _clean_error_text(str(parsed.get("code") or ""), str(parsed.get("error") or out[:220] or "Unable to stage buy."))
+        err = _clean_error_text(code_st, str(parsed.get("error") or out[:260] or "Unable to stage buy."))
+        if code_st in ("NON_AFK_PRICE_JUMP", "NO_NON_AFK_OFFERS"):
+            from decimal import Decimal
+            fair_cap = float(parsed.get("fair_cap") or 0.0045)
+            fair_cap_s = poaswap_exec.format_asset_human(Decimal(f"{fair_cap:.6f}"))
+            pair_s = str(parsed.get("pair") or "SOL-solana")
+            rfq_cb = poaswap_exec.build_rfq_fallback_callback(pair=pair_s, poa_size=2_000_000, max_price=fair_cap)
+            return {
+                "ok": False,
+                "mode": "reply",
+                "toast": "Next non-AFK ask is far above floor",
+                "text": f"🛡️ {err}",
+                "inline_rows": [
+                    [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}, {"text": f"🛡️ Wait Queue (<= {fair_cap_s})", "callback_data": f"psw:queue_start:8:{fair_cap_s}:skip_afk"}],
+                    [{"text": "📊 Live Sellers", "callback_data": "psw:queue_pick:8"}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+                ],
+            }
         rfq_cb = poaswap_exec.build_rfq_fallback_callback()
         return {
             "ok": False,
@@ -651,7 +676,7 @@ def _execute_psw_action(
             "toast": "Could not stage buy",
             "text": f"⚠️ {err}",
             "inline_rows": [
-                [{"text": "🔄 Try Again", "callback_data": "psw:stage_buy2"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}],
+                [{"text": "🔄 Try Again", "callback_data": action}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}],
                 [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
             ],
         }
@@ -678,22 +703,42 @@ def _execute_psw_action(
                 cap_lbl = f"<= {parts[3].strip()} SOL/1M"
             except Exception:
                 max_px = None
+        skip_afk_flag = len(parts) >= 5 and parts[4].strip().lower() in ("skip_afk", "skipafk", "1", "true")
         rc, out = _run_captured(
             poaswap_exec.cmd_sc_buy_queue,
             argparse.Namespace(
                 pick_price=False, start=True, status=False, stop=False, target_fills=tgt, wave_size=2,
                 pair="SOL-solana", max_price=max_px, wallet=None, from_crypto=None,
-                cheapest_only=False, exclude_maker=None, card=False, notify=True,
+                cheapest_only=False, skip_afk=skip_afk_flag, exclude_maker=None, card=False, notify=True,
             ),
         )
         if rc == 0:
+            parsed_q: Dict[str, Any] = {}
+            try:
+                parsed_q = json.loads(out) if out else {}
+            except Exception:
+                parsed_q = {}
+            staged_now = bool((parsed_q.get("stage") or {}).get("staged"))
+            skip_lbl = " · 🛡️ Skip AFK ON" if skip_afk_flag else ""
+            if staged_now:
+                next_line = "• Next: Approve Wave #1 on the card below (0 funds spent until approved)."
+                q_rows: List[List[Dict[str, str]]] = [
+                    [{"text": "📋 Queue Status", "callback_data": "psw:queue_status"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
+                ]
+            else:
+                rfq_cb = poaswap_exec.build_rfq_fallback_callback(pair="SOL-solana", poa_size=min(5_000_000, tgt * 1_000_000), max_price=max_px)
+                next_line = "• Watching: No matching non-AFK seller <= cap right now — Wave #1 will auto-stage for your approval the moment one appears (0 funds spent)."
+                q_rows = [
+                    [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
+                    [{"text": "📋 Queue Status", "callback_data": "psw:queue_status"}],
+                ]
             return {
                 "ok": True,
                 "mode": "edit",
                 "preserve_context": False,
                 "toast": f"🔁 {tgt}-ask wave queue armed!",
-                "text": f"🔁 Armed ({_now_hms()}) — {tgt}-ask wave queue ({cap_lbl}).\n• Next: Approve Wave #1 on the card below (0 funds spent until approved).",
-                "inline_rows": [[{"text": "📋 Queue Status", "callback_data": "psw:queue_status"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}]],
+                "text": f"🔁 Armed ({_now_hms()}) — {tgt}-ask wave queue ({cap_lbl}{skip_lbl}).\n{next_line}",
+                "inline_rows": q_rows,
             }
         return {"ok": False, "mode": "reply", "toast": "Queue start failed", "text": f"⚠️ Could not start wave queue: {out[:200]}", "inline_rows": None}
 
