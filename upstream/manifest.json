@@ -1,10 +1,10 @@
 {
   "origin": "https://poaswap.io",
   "api_version": "1.1.25",
-  "commit": "edfcfebdf66a",
-  "synced_at": 1797113691,
-  "synced_date": "2026-12-12",
-  "route_count": 81,
+  "commit": "5c5644269a5e",
+  "synced_at": 1797235072,
+  "synced_date": "2026-12-14",
+  "route_count": 84,
   "route_keys": [
     "GET /",
     "GET /actions",
@@ -19,6 +19,8 @@
     "POST /balance",
     "POST /beacon",
     "GET /book",
+    "GET /book/deltas",
+    "GET /book/deltas/stream",
     "GET /candles",
     "GET /check",
     "GET /compose",
@@ -44,6 +46,7 @@
     "GET /market-alerts/{id}",
     "DELETE /market-alerts/{id}",
     "POST /market-alerts/{id}/test",
+    "POST /my/swaps/pending",
     "GET /netfacts",
     "GET /nonce-check",
     "POST /nonce-topup",
@@ -134,12 +137,12 @@
     "webhook_remove",
     "webhook_status"
   ],
-  "openapi_surface_sha256": "7389c1c72a51270cc63cc9c46ab1034697a94dfdd4e9633ecd537df95f72bf3f",
+  "openapi_surface_sha256": "90b6061e56900e3dfb5f217fbc4d0854484287ff09d907aaf5f10ffb40a605a2",
   "llms_sha256": "35cfa2f29c3228965d05ad171f1e1db2adf3f933252694ccec1653c1e1763fdf",
   "llms_bytes": 31834,
   "minepoa": {
     "chain_id": "poa-mainnet-1",
-    "open_epoch": 194,
+    "open_epoch": 200,
     "engine_sha256": "ee8855656c83f01f4600a471df70688150f4485b7195045bab5f20dfa26b5790",
     "params_sha256": "0c2c310878986bacf01d8906df8d6abf9146b0cbf774f41ff11fdcfbda446189"
   }
