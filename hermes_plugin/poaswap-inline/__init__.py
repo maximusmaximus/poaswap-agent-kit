@@ -25,15 +25,20 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
+_PROGRESS_TLS = threading.local()
 
 _STATUS_DIVIDER = "\n\n───\n"
 POST_MUTATION_COOLDOWN_S = 2.0
 HEARTBEAT_INTERVAL_S = 5.0
+CONFIRM_MAX_RETRIES = 3
+CONFIRM_RETRY_BACKOFFS: Tuple[float, ...] = (2.0, 4.0)
+_NON_RETRYABLE_BROADCAST_OPS = frozenset({"sc_take_complete", "sol_nonce_init"})
 _MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_")
 
 # Chat-wide concurrency lock: prevents tapping ANY other button in the same chat while running.
@@ -333,8 +338,54 @@ def _describe_action(action: str) -> Dict[str, Any]:
     }
 
 
-def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dict[str, Any]:
+def _clean_error_text(code: str, err: str) -> str:
+    """Strip duplicate leading `<CODE>:` prefixes so Telegram alerts never show `CODE: CODE: ...`."""
+    c = str(code or "").strip()
+    e = str(err or "").strip()
+    if c and e:
+        prefix = f"{c}:"
+        while e.lower().startswith(prefix.lower()):
+            e = e[len(prefix) :].strip()
+    return e
+
+
+def _is_retryable_confirm_error(code: str, err: str, parsed: Dict[str, Any]) -> bool:
+    """Return True only for safe transient network/upstream errors (never on-chain broadcast errors)."""
+    if parsed.get("retryable") is True:
+        return True
+    c = str(code or "").strip().upper()
+    if c == "UPSTREAM_TIMEOUT":
+        return True
+    low = str(err or "").lower()
+    transient_markers = (
+        "timed out",
+        "timeout",
+        "http 0",
+        "http 429",
+        "http 502",
+        "http 503",
+        "http 504",
+        "temporarily",
+        "connection reset",
+        "connection refused",
+        "remote end closed",
+    )
+    if c in ("OFFER_INSPECT_FAILED", "SWAPS_UNAVAILABLE", "PREFLIGHT_BLOCKED", "TAKE_REGISTER_FAILED", "ERROR"):
+        return any(m in low for m in transient_markers)
+    return False
+
+
+def _execute_psw_action(
+    action: str,
+    *,
+    message_id: Optional[int] = None,
+    progress_state: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """Run a `psw:*` inline action synchronously in a worker thread (zero LLM tokens)."""
+    if progress_state is None:
+        tls_state = getattr(_PROGRESS_TLS, "state", None)
+        if isinstance(tls_state, dict):
+            progress_state = tls_state
     _ensure_bin_on_path()
     import poa_confirm
     import poaswap_cli
@@ -376,32 +427,65 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
                     [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}, {"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
                 ],
             }
-        rc, out = _run_captured(
-            poaswap_exec.cmd_confirm_pending,
-            argparse.Namespace(op=op, delay=0.5, notify=True),
-        )
-        parsed: Dict[str, Any] = {}
-        try:
-            parsed = json.loads(out) if out else {}
-        except Exception:
-            parsed = {}
 
-        # Real authenticated human tap via Telegram CallbackQuery: if hit anti-LLM min-age guard
-        # (<=10s), wait out the remaining seconds smoothly while buttons remain locked and retry once!
-        if rc != 0 and str(parsed.get("code") or "") == "CONFIRM_TOO_FAST":
-            err_msg = str(parsed.get("error") or "")
-            m_wait = re.search(r"\((\d+)s\s*<\s*(\d+)s\)", err_msg)
-            wait_s = (int(m_wait.group(2)) - int(m_wait.group(1)) + 1) if m_wait else 0
-            if 0 < wait_s <= 10:
-                time.sleep(wait_s)
-                rc, out = _run_captured(
-                    poaswap_exec.cmd_confirm_pending,
-                    argparse.Namespace(op=op, delay=0.5, notify=True),
-                )
-                try:
-                    parsed = json.loads(out) if out else {}
-                except Exception:
-                    parsed = {}
+        max_tries = 1 if op in _NON_RETRYABLE_BROADCAST_OPS else max(1, int(CONFIRM_MAX_RETRIES))
+        rc = 2
+        out = ""
+        parsed: Dict[str, Any] = {}
+        attempts_used = 0
+
+        for attempt in range(max_tries):
+            attempts_used = attempt + 1
+            if attempt > 0 and progress_state is not None:
+                progress_state["note"] = f"Retrying after upstream blip (attempt {attempts_used}/{max_tries})..."
+            rc, out = _run_captured(
+                poaswap_exec.cmd_confirm_pending,
+                argparse.Namespace(op=op, delay=0.5, notify=True),
+            )
+            parsed = {}
+            try:
+                parsed = json.loads(out) if out else {}
+            except Exception:
+                parsed = {}
+
+            # Real authenticated human tap via Telegram CallbackQuery: if hit anti-LLM min-age guard
+            # (<=10s), wait out the remaining seconds smoothly while buttons remain locked and retry once!
+            if rc != 0 and str(parsed.get("code") or "") == "CONFIRM_TOO_FAST":
+                err_msg = str(parsed.get("error") or "")
+                m_wait = re.search(r"\((\d+)s\s*<\s*(\d+)s\)", err_msg)
+                wait_s = (int(m_wait.group(2)) - int(m_wait.group(1)) + 1) if m_wait else 0
+                if 0 < wait_s <= 10:
+                    time.sleep(wait_s)
+                    rc, out = _run_captured(
+                        poaswap_exec.cmd_confirm_pending,
+                        argparse.Namespace(op=op, delay=0.5, notify=True),
+                    )
+                    try:
+                        parsed = json.loads(out) if out else {}
+                    except Exception:
+                        parsed = {}
+
+            if rc == 0:
+                break
+
+            code_try = str(parsed.get("code") or "ERROR")
+            err_try = str(parsed.get("error") or "").strip()
+            if parsed.get("retry_staged"):
+                # Stage 1 already performed 3 internal POST retries & re-staged a fresh token for 1-tap Try Again
+                attempts_used = max(attempts_used, CONFIRM_MAX_RETRIES)
+                break
+            if (
+                attempt < max_tries - 1
+                and _is_retryable_confirm_error(code_try, err_try, parsed)
+                and _resolve_confirm_op(hint) == op
+            ):
+                sleep_s = CONFIRM_RETRY_BACKOFFS[min(attempt, len(CONFIRM_RETRY_BACKOFFS) - 1)] if CONFIRM_RETRY_BACKOFFS else 2.0
+                if progress_state is not None:
+                    progress_state["note"] = f"Upstream timed out — auto-retrying ({attempt + 2}/{max_tries})..."
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
+                continue
+            break
 
         if rc != 0:
             code = str(parsed.get("code") or "ERROR")
@@ -413,6 +497,7 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
                         break
             if not err:
                 err = "Action did not complete (check status below)." if out.strip().startswith("{") else (out[:220] or "Action did not complete.")
+            err = _clean_error_text(code, err)
             if code == "CONFIRM_TOO_FAST":
                 return {
                     "ok": False,
@@ -420,14 +505,38 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
                     "toast": "Wait a few seconds, then tap once to confirm.",
                     "status_note": f"⏱️ Safety pause ({_now_hms()}) — wait a few seconds, then tap once to confirm.",
                 }
+
+            rfq_cb = poaswap_exec.build_rfq_fallback_callback()
+            still_pending = _resolve_confirm_op(hint)
+            tries_note = f" after {attempts_used} tries" if attempts_used > 1 else ""
+            if still_pending:
+                retry_rows: List[List[Dict[str, str]]] = [
+                    [{"text": "🔄 Try Again", "callback_data": f"psw:confirm:{hint}"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+                    [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}, {"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}],
+                ]
+                return {
+                    "ok": False,
+                    "mode": "edit",
+                    "preserve_context": True,
+                    "toast": f"Stopped ({code}) — tap Try Again",
+                    "text": (
+                        f"⚠️ Stopped ({_now_hms()}{tries_note}) — {code}: {err[:240]}\n"
+                        f"• 0 funds spent — approval is still ready. Tap 🔄 Try Again, or 📣 Post Buy Intent (RFQ)."
+                    ),
+                    "inline_rows": retry_rows,
+                }
             return {
                 "ok": False,
                 "mode": "edit",
                 "preserve_context": True,
                 "toast": f"Stopped: {code}",
-                "text": f"⚠️ Stopped ({_now_hms()}) — {code}: {err[:260]}\n• No additional funds spent.",
+                "text": (
+                    f"⚠️ Stopped ({_now_hms()}{tries_note}) — {code}: {err[:240]}\n"
+                    f"• No additional funds spent."
+                ),
                 "inline_rows": [
-                    [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}],
+                    [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}],
+                    [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
                 ],
             }
 
@@ -534,8 +643,18 @@ def _execute_psw_action(action: str, *, message_id: Optional[int] = None) -> Dic
             pass
         if parsed.get("code") == "NONCE_SETUP_STAGED":
             return {"ok": True, "mode": "restore", "toast": "🔧 Nonce setup staged below!", "status_note": f"🔧 Staged Solana nonce setup below ({_now_hms()})."}
-        err = str(parsed.get("error") or out[:220] or "Unable to stage buy.")
-        return {"ok": False, "mode": "reply", "toast": "Could not stage buy", "text": f"⚠️ {err}", "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}]]}
+        err = _clean_error_text(str(parsed.get("code") or ""), str(parsed.get("error") or out[:220] or "Unable to stage buy."))
+        rfq_cb = poaswap_exec.build_rfq_fallback_callback()
+        return {
+            "ok": False,
+            "mode": "reply",
+            "toast": "Could not stage buy",
+            "text": f"⚠️ {err}",
+            "inline_rows": [
+                [{"text": "🔄 Try Again", "callback_data": "psw:stage_buy2"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb}],
+                [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}],
+            ],
+        }
 
     if action.startswith("psw:queue_pick:"):
         try:
@@ -716,6 +835,7 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
         edit_lock = asyncio.Lock()
         done_evt = asyncio.Event()
         hb_task: Optional[asyncio.Task] = None
+        progress_state: Dict[str, str] = {}
 
         async def _safe_edit(text: str, markup: Any) -> None:
             if msg is None:
@@ -739,7 +859,9 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
                 except asyncio.TimeoutError:
                     el = max(1, int(time.monotonic() - started_mono))
                     hb_pill = _to_ptb_markup([[{"text": f"⏳ {info['short']} ({el}s)...", "callback_data": "psw:noop"}]])
-                    hb_status = f"⏳ {info['short']} ({el}s) — Still in progress; buttons are locked so nothing else fires by accident..."
+                    extra_note = str(progress_state.get("note") or "").strip()
+                    hb_detail = extra_note or "Still in progress; buttons are locked so nothing else fires by accident..."
+                    hb_status = f"⏳ {info['short']} ({el}s) — {hb_detail}"
                     await _safe_edit(_with_status_footer(base_clean, hb_status), hb_pill)
 
         async def _notify_fallback(text: str, inline_rows: Optional[List[List[Dict[str, str]]]] = None) -> None:
@@ -765,7 +887,15 @@ def _wire_poaswap_telegram(app: Any, adapter: Any = None) -> None:
                 await _safe_edit(_with_status_footer(base_clean, info["working"]), lock_pill)
                 hb_task = asyncio.create_task(_heartbeat())
 
-            res = await asyncio.to_thread(_execute_psw_action, data, message_id=mid if mid else None)
+            def _run_with_progress() -> Dict[str, Any]:
+                prev_ps = getattr(_PROGRESS_TLS, "state", None)
+                _PROGRESS_TLS.state = progress_state
+                try:
+                    return _execute_psw_action(data, message_id=mid if mid else None)
+                finally:
+                    _PROGRESS_TLS.state = prev_ps
+
+            res = await asyncio.to_thread(_run_with_progress)
             done_evt.set()
             if hb_task is not None:
                 hb_task.cancel()

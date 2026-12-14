@@ -917,7 +917,8 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                         return 200, {"fills": []}
                     return 404, {}
 
-                with mock.patch.object(poaswap_exec, "rest_get", side_effect=_fake_rest_get):
+                with mock.patch.object(poaswap_exec, "rest_get", side_effect=_fake_rest_get), \
+                     mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, {})):
                     # 1. Default fast-maker preference picks fast (0.0035 <= 1.25*0.003) & new (0.0032), refusing 10x outlier!
                     top2 = poaswap_exec._pick_uncontested_book_offers_detailed("SOL-solana", 2)
                     self.assertEqual([r["offer_id"] for r in top2], ["d" * 64, "c" * 64])
@@ -947,7 +948,8 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                         }
                     ]
                 }
-                with mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, extreme_book) if p == "/book" else (200, {"fills": []})):
+                with mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, extreme_book) if p == "/book" else (200, {"fills": []})), \
+                     mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, {})):
                     guarded = poaswap_exec._pick_uncontested_book_offers_detailed("SOL-solana", 1)
                     self.assertEqual(guarded[0]["offer_id"], "a" * 64)
                     self.assertIn("🔴 timed out", guarded[0]["maker_badge"])
@@ -1456,6 +1458,305 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                     r_tg = poaswap_notify.send_telegram("Hello", bot_token="123:testtok", chat_id="12345")
                 self.assertTrue(r_tg["ok"])
                 self.assertEqual(len(tg_calls), 2)
+            finally:
+                if old_env is None:
+                    os.environ.pop("POASWAP_HOME", None)
+                else:
+                    os.environ["POASWAP_HOME"] = old_env
+
+    def test_offer_inspect_book_fallback_and_minepoa_lapsed_scoring(self) -> None:
+        """
+        Verify:
+        1. `_inspect_live_offer_for_take` falls back cleanly to live poaswap.io `/book` schema
+           (`payout.address` and `exp`, NOT broken `payout.to` / `expires_ts`) when minepoa times out.
+        2. When BOTH minepoa and `/book` time out, verified `cached_offer` allows confirm-pending to proceed.
+        3. Live minepoa `/api/swaps` `takes.lapsed_unsigned > 0` with `released == 0` scores the maker
+           as `tier=4` (`🔴 0/N signed (AFK)`) instead of falsely labeling them `🟡 new maker`.
+        """
+        import poaswap_exec
+
+        oid_afk1 = "1" * 64
+        oid_afk2 = "2" * 64
+        oid_new = "3" * 64
+        afk_maker = "poa1AfkMaker1111111111111111111111111111111111"
+        new_maker = "poa1NewMaker2222222222222222222222222222222222"
+        sol_dest = "6d7qfHwtHykpjt6M52Z8TNKMrft7e1m7NFdD6cBxiyLv"
+        future_exp = int(time.time()) + 86400
+
+        real_book_payload = {
+            "pairs": [
+                {
+                    "asset": "SOL",
+                    "chain": "solana",
+                    "asks": [
+                        {
+                            "id": oid_afk1,
+                            "poa": 1000000.0,
+                            "want": 0.003,
+                            "px": 0.003,
+                            "exp": future_exp,
+                            "takeable": True,
+                            "payout": {"state": "verified", "chain": "solana", "address": sol_dest},
+                            "maker": {"addr": afk_maker},
+                            "record": None,
+                        },
+                        {
+                            "id": oid_afk2,
+                            "poa": 1000000.0,
+                            "want": 0.003,
+                            "px": 0.003,
+                            "exp": future_exp,
+                            "takeable": True,
+                            "payout": {"state": "verified", "chain": "solana", "address": sol_dest},
+                            "maker": {"addr": afk_maker},
+                            "record": None,
+                        },
+                        {
+                            "id": oid_new,
+                            "poa": 1000000.0,
+                            "want": 0.0033,
+                            "px": 0.0033,
+                            "exp": future_exp,
+                            "takeable": True,
+                            "payout": {"state": "verified", "chain": "solana", "address": sol_dest},
+                            "maker": {"addr": new_maker},
+                            "record": None,
+                        },
+                    ],
+                }
+            ]
+        }
+
+        # 1. minepoa returns HTTP 0 (timeout across retries) -> `/book` fallback parses `payout.address` & `exp`!
+        with mock.patch.object(poaswap_exec, "http_request_json", return_value=(0, {"error": "ReadTimeout"}, {})), \
+             mock.patch.object(poaswap_exec, "rest_get", return_value=(200, real_book_payload)), \
+             mock.patch("time.sleep", return_value=None):
+            info = poaswap_exec._inspect_live_offer_for_take(oid_afk1)
+        self.assertEqual(info["offer_id"], oid_afk1)
+        self.assertEqual(info["want_to"], sol_dest)
+        self.assertEqual(info["want_amount"], "0.003")
+        self.assertEqual(info["poa_locked"], "1000000.000000")
+        self.assertEqual(info["taker_receives_poa"], "990000.000000")
+        self.assertEqual(info["expires_ts"], future_exp)
+
+        # 2. Both minepoa AND `/book` return HTTP 0 -> verified `cached_offer` fallback succeeds!
+        with mock.patch.object(poaswap_exec, "http_request_json", return_value=(0, {"error": "ReadTimeout"}, {})), \
+             mock.patch.object(poaswap_exec, "rest_get", return_value=(0, {"error": "ReadTimeout"})), \
+             mock.patch("time.sleep", return_value=None):
+            cached_res = poaswap_exec._inspect_live_offer_for_take(oid_afk1, cached_offer=info)
+        self.assertTrue(cached_res.get("_from_cache"))
+        self.assertEqual(cached_res["want_to"], sol_dest)
+        self.assertEqual(cached_res["want_amount"], "0.003")
+
+        # 3. Live minepoa `takes.lapsed_unsigned` replaces `🟡 new maker` with `🔴 0/6 signed (AFK)` (tier=4)
+        #    and ranks the genuine new maker (`tier=2`, 0.0033 <= 1.25*0.003) ahead of the AFK seller!
+        live_swaps_map = {
+            oid_afk1: {"offer_id": oid_afk1, "maker": afk_maker, "takes": {"registered": 3, "released": 0, "lapsed_unsigned": 3, "pending": 0}},
+            oid_afk2: {"offer_id": oid_afk2, "maker": afk_maker, "takes": {"registered": 3, "released": 0, "lapsed_unsigned": 3, "pending": 0}},
+            oid_new: {"offer_id": oid_new, "maker": new_maker, "takes": {"registered": 0, "released": 0, "lapsed_unsigned": 0, "pending": 0}},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, real_book_payload) if p == "/book" else (200, {"fills": []})), \
+                 mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, live_swaps_map)):
+                picked = poaswap_exec._pick_uncontested_book_offers_detailed("SOL-solana", 3, state_dir=Path(td))
+        self.assertEqual(picked[0]["offer_id"], oid_new)
+        self.assertEqual(picked[0]["maker_tier"], 2)
+        self.assertEqual(picked[1]["maker_tier"], 4)
+        self.assertIn("🔴 0/6 signed (AFK)", picked[1]["maker_badge"])
+
+    def test_swap_intent_3_retries_restage_and_inline_try_again_button(self) -> None:
+        """
+        Verify:
+        1. `POST /api/swap-intent` automatically retries up to 3 times on HTTP 0/503 and succeeds on attempt #3.
+        2. When all 3 POST attempts time out (0 SOL sent), `cmd_confirm_pending` returns `UPSTREAM_TIMEOUT`
+           with `retry_staged=True` and re-stages `pending_sc_take.json` so 1-tap `🔄 Try Again` works.
+        3. `poaswap-inline` auto-retries transient confirm errors up to 3 times, deduplicates
+           `UPSTREAM_TIMEOUT: UPSTREAM_TIMEOUT:`, shows `🔄 Try Again` (`psw:confirm:swap`) when pending
+           remains alive, and NEVER auto-retries broadcast ops (`sc_take_complete`).
+        """
+        import argparse
+        import contextlib
+        import importlib.util
+        import io
+        import poa_chain_crypto
+        import poa_confirm
+        import poa_crypto
+        import poaswap_exec
+        import poaswap_keys
+        import poaswap_wallet
+
+        with tempfile.TemporaryDirectory() as td:
+            old_env = os.environ.get("POASWAP_HOME")
+            os.environ["POASWAP_HOME"] = td
+            try:
+                poa_w = poa_crypto.keypair_from_seed(bytes([0x44] * 32))
+                poaswap_keys.save_wallet("k01", poa_w, set_default=True)
+                sol_w = poa_chain_crypto.sol_generate_keypair()
+                poaswap_wallet.save_crypto_wallet(alias="sol-main", chain="solana", kp=sol_w, label="POASwap SOL Vault", set_default=True)
+                seller_sol = poa_chain_crypto.sol_generate_keypair()
+                ready_nonce = {
+                    "ok": True,
+                    "initialized": True,
+                    "nonce_account": sol_w["address"],
+                    "nonce_hash": poa_crypto.b58encode(bytes([0x55] * 32)),
+                    "slot": 0,
+                }
+                oid = "e" * 64
+                live_offer = {
+                    "offer_id": oid,
+                    "maker": "poa1MakerTest999999999999999999999999999999999",
+                    "poa_locked": "1000000.000000",
+                    "taker_receives_poa": "990000.000000",
+                    "want_chain": "solana",
+                    "want_asset": "SOL",
+                    "want_amount": "0.003",
+                    "want_to": seller_sol["address"],
+                    "expires_ts": int(time.time()) + 86400,
+                }
+
+                # Stage dry-run & verify cached `offers_info` is persisted inside `pending_sc_take.json`
+                buf_d = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}), \
+                     contextlib.redirect_stdout(buf_d):
+                    rc_d = poaswap_exec.cmd_sc_swap_take(
+                        argparse.Namespace(offer=oid, auto=False, pair="SOL-solana", count=1, max_price=None, wallet="k01", from_crypto="sol-main", nonce_slot=None, allow_recent_blockhash=False, dry_run=True, confirm=None, notify=True)
+                    )
+                self.assertEqual(rc_d, 0)
+                pend_doc = json.loads((Path(td) / "pending_sc_take.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(pend_doc.get("offers_info") or []), 1)
+                self.assertEqual(pend_doc["offers_info"][0]["want_to"], seller_sol["address"])
+
+                # 1. All 3 POST /api/swap-intent attempts time out -> re-stages pending_sc_take.json cleanly!
+                post_calls = []
+
+                def _always_timeout(method, url, **kw):
+                    if url.endswith("/api/params"):
+                        return 200, {"chain_id": "poa-mainnet-1"}, {}
+                    if url.endswith("/api/swap-intent"):
+                        post_calls.append(url)
+                        return 0, {"error": "ReadTimeout"}, {}
+                    return 404, {}, {}
+
+                buf_fail = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
+                     mock.patch.object(poaswap_exec, "http_request_json", side_effect=_always_timeout), \
+                     mock.patch("time.sleep", return_value=None), \
+                     contextlib.redirect_stdout(buf_fail):
+                    rc_fail = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_swap_take", delay=0.0, notify=True))
+                self.assertEqual(rc_fail, 2)
+                self.assertEqual(len(post_calls), 3)
+                fail_j = json.loads(buf_fail.getvalue())
+                self.assertEqual(fail_j["code"], "UPSTREAM_TIMEOUT")
+                self.assertTrue(fail_j.get("retry_staged"))
+                self.assertTrue((Path(td) / "pending_sc_take.json").is_file())
+
+                # 2. Now POST succeeds on attempt #3 (HTTP 0 -> HTTP 503 -> HTTP 200)!
+                flaky_posts = []
+
+                def _succeed_on_3rd(method, url, **kw):
+                    if url.endswith("/api/params"):
+                        return 200, {"chain_id": "poa-mainnet-1"}, {}
+                    if url.endswith("/api/swap-intent"):
+                        flaky_posts.append(url)
+                        if len(flaky_posts) == 1:
+                            return 0, {"error": "ReadTimeout"}, {}
+                        if len(flaky_posts) == 2:
+                            return 503, {"error": "temporarily unavailable"}, {}
+                        return 200, {"ok": True, "offer": oid, "ref": "retry3_ref_ok", "receipt_ready": False, "hold_s": 1800, "grace_s": 1800}, {}
+                    return 404, {}, {}
+
+                buf_ok = io.StringIO()
+                with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
+                     mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
+                     mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
+                     mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
+                     mock.patch.object(poaswap_exec, "http_request_json", side_effect=_succeed_on_3rd), \
+                     mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card", return_value={"ok": True}), \
+                     mock.patch("time.sleep", return_value=None), \
+                     contextlib.redirect_stdout(buf_ok):
+                    rc_ok = poaswap_exec.cmd_confirm_pending(argparse.Namespace(op="sc_swap_take", delay=0.0, notify=True))
+                self.assertEqual(rc_ok, 0)
+                self.assertEqual(len(flaky_posts), 3)
+                ok_j = json.loads(buf_ok.getvalue())
+                self.assertEqual(ok_j["results"][0]["attempts"], 3)
+
+                # 3. Verify `poaswap-inline` 3-retry loop, deduplicated error text, Try Again button, and broadcast safety
+                plugin_path = REPO_ROOT / "hermes_plugin" / "poaswap-inline" / "__init__.py"
+                spec = importlib.util.spec_from_file_location("poaswap_inline_retry_test", plugin_path)
+                assert spec and spec.loader
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+
+                # Create an active pending swap pointer
+                (Path(td) / "pending_sc_take.json").write_text(
+                    json.dumps({"op": "sc_swap_take", "confirm_token": "psw1_" + "a" * 32, "expires_at": int(time.time()) + 600}),
+                    encoding="utf-8",
+                )
+
+                # 3a. All 3 attempts fail with duplicated UPSTREAM_TIMEOUT prefix -> deduped text + Try Again button!
+                inline_calls = []
+
+                def _inline_timeout_all(ns):
+                    inline_calls.append(ns.op)
+                    print(json.dumps({"ok": False, "code": "UPSTREAM_TIMEOUT", "error": "UPSTREAM_TIMEOUT: minepoa.com timed out checking offer (HTTP 0, 0 funds spent)."}))
+                    return 2
+
+                prog_state: dict = {}
+                with mock.patch.object(poaswap_exec, "cmd_confirm_pending", side_effect=_inline_timeout_all), \
+                     mock.patch.object(mod, "CONFIRM_RETRY_BACKOFFS", (0.0, 0.0)):
+                    res_fail = mod._execute_psw_action("psw:confirm:swap", progress_state=prog_state)
+                self.assertFalse(res_fail["ok"])
+                self.assertEqual(len(inline_calls), 3)
+                self.assertNotIn("UPSTREAM_TIMEOUT: UPSTREAM_TIMEOUT:", res_fail["text"])
+                self.assertIn("after 3 tries", res_fail["text"])
+                self.assertIn("0 funds spent", res_fail["text"])
+                self.assertEqual(res_fail["inline_rows"][0][0]["text"], "🔄 Try Again")
+                self.assertEqual(res_fail["inline_rows"][0][0]["callback_data"], "psw:confirm:swap")
+                self.assertTrue(any("Post Buy Intent" in b["text"] for row in res_fail["inline_rows"] for b in row))
+
+                # 3b. Fails twice then succeeds on 3rd try!
+                recover_calls = []
+
+                def _inline_recover_3rd(ns):
+                    recover_calls.append(ns.op)
+                    if len(recover_calls) < 3:
+                        print(json.dumps({"ok": False, "code": "UPSTREAM_TIMEOUT", "error": "minepoa.com timed out (HTTP 0)"}))
+                        return 2
+                    print(json.dumps({"ok": True, "registered": 2, "total": 2, "receipt_ready_now": 0}))
+                    return 0
+
+                with mock.patch.object(poaswap_exec, "cmd_confirm_pending", side_effect=_inline_recover_3rd), \
+                     mock.patch.object(mod, "CONFIRM_RETRY_BACKOFFS", (0.0, 0.0)):
+                    res_rec = mod._execute_psw_action("psw:confirm:swap")
+                self.assertTrue(res_rec["ok"])
+                self.assertEqual(len(recover_calls), 3)
+                self.assertIn("Registered 2/2", res_rec["text"])
+
+                # 3c. Broadcast op (`sc_take_complete`) NEVER auto-retries!
+                (Path(td) / "pending_sc_complete.json").write_text(
+                    json.dumps({"op": "sc_take_complete", "confirm_token": "psw1_" + "b" * 32, "expires_at": int(time.time()) + 600}),
+                    encoding="utf-8",
+                )
+                bcast_calls = []
+
+                def _bcast_timeout(ns):
+                    bcast_calls.append(ns.op)
+                    print(json.dumps({"ok": False, "code": "UPSTREAM_TIMEOUT", "error": "RPC timeout"}))
+                    return 2
+
+                with mock.patch.object(poaswap_exec, "cmd_confirm_pending", side_effect=_bcast_timeout), \
+                     mock.patch.object(mod, "CONFIRM_RETRY_BACKOFFS", (0.0, 0.0)):
+                    mod._execute_psw_action("psw:confirm:sc_take_complete")
+                self.assertEqual(len(bcast_calls), 1)
             finally:
                 if old_env is None:
                     os.environ.pop("POASWAP_HOME", None)
