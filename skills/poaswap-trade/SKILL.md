@@ -6,7 +6,7 @@ description: "Operate poaswap.io order book, quotes, best-execution quote2, FX, 
 # `poaswap-trade` — POASwap Order Book, Batches & Settlement
 
 <!-- UPSTREAM-SYNC:START -->
-> **Synced Upstream (`poaswap.io`):** `v1.1.25` (`5c5644269a5e`) · **84 REST routes** · **43 MCP tools** · synced `2026-12-14` · Added routes: `GET /book/deltas`, `GET /book/deltas/stream`, `POST /my/swaps/pending`
+> **Synced Upstream (`poaswap.io`):** `v1.1.25` (`19bbbbba165b`) · **84 REST routes** · **43 MCP tools** · synced `2026-12-15`
 <!-- UPSTREAM-SYNC:END -->
 
 Prefix all Python commands with `{{PY_BIN}} {{REPO_DIR}}/bin/`.
