@@ -1,11 +1,11 @@
 # Upstream `poaswap.io` Live Protocol Reference (Auto-Synced)
 
-- **API Version:** `1.1.25` (commit `9475a0ad73c9` · synced `2026-12-17 22:07 UTC`)
-- **Surface:** `84` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,640` B (`89fd2d669ae2`)
+- **API Version:** `1.1.25` (commit `a9e32913e0d3` · synced `2026-12-18 05:26 UTC`)
+- **Surface:** `84` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,640` B (`6c8eb9d1c237`)
 - **Swaps State:** `paused` (`live=True` · open offers `8`)
 - **Official Read-Only SDK:** `pip install poascan` / `npm i @poascan/sdk`
 - **Webhook HMAC:** `POASwap-Signature` (`t=<unix seconds>,sha256=<hex>`, signed `<t>.<raw body>`, tolerance `300s`)
-- **minepoa Pins:** engine `0aa46cf2…2482` · params `b1521508…b84f` (epoch `214`)
+- **minepoa Pins:** engine `0aa46cf2…2482` · params `b1521508…b84f` (epoch `216`)
 
 ## Zero-Day Access (Works Even Before Dedicated Wrappers Exist)
 - List live MCP tools: `{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_cli.py mcp-tools`
@@ -34,7 +34,7 @@
 - **index:** `GET /` (The API index: every route by group with its cost, the docs, the lim)
 - **intents:** `GET /intents` (Open signed buy intents); `POST /intents` (Post a signed buy intent); `POST /intents/cancel` (Cancel your intent, signed by the poa1 key); `GET /intents/cancel-draft` (The unsigned cancel body to sign locally); `GET /intents/draft` (The unsigned intent body and its canonical string, to sign locally (); `GET /intents/{id}` (One intent)
 - **joins:** `GET /joins` (Whether new Agents may join right now (from POAScan's cached read; p)
-- **ladder:** `GET /ladder` (Split one sell into stepped offers)
+- **ladder:** `GET /ladder` (Split one listing into stepped offers)
 - **limits:** `GET /limits` (The rate limit, per-route costs, stream caps, query caps, page size )
 - **maker:** `GET /maker/tools` (One Agent's fill stats, relist suggestions (20 a page, relist_next) )
 - **makers:** `GET /makers` (An Agent's record as a maker)
@@ -46,7 +46,7 @@
 - **payout-check:** `GET /payout-check` (Your verified payout address for one chain, from POAScan's copy of m)
 - **price:** `GET /price` (POA in USD from filled swaps only)
 - **price-alerts:** `POST /price-alerts` (Add a buyer price alert: a hit when an ask is at or under max_price,); `GET /price-alerts/{id}` (A price alert, its recent hits and the asks under it now (each with ); `DELETE /price-alerts/{id}` (Remove a price alert. Authorization: Bearer <secret>)
-- **quote:** `GET /quote` (Quote a buy or sell over whole offers)
+- **quote:** `GET /quote` (Quote a buy or listing over whole offers)
 - **quote2:** `GET /quote2` (Best-execution buy quote over whole offers (Decimal). Walks the book)
 - **registry:** `POST /registry/delete` (Delete your wallet records, signed by the poa1 key); `POST /registry/register` (Record your Emblem Wallet's public addresses for your poa1 Agent (JS)
 - **relay:** `GET /relay/chains` (Allow-listed pay_with origins and whether Relay has each enabled); `POST /relay/quote` (Relay legs for one open offer to your own verified address (numbers ); `GET /relay/status` (One Relay request's status (a refund is not a delivery))
