@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 Environment=HOME=%h
-ExecStart={{PY_BIN}} {{REPO_DIR}}/bin/poaswap_self_update.py apply --docs-only
+ExecStart={{PY_BIN}} {{REPO_DIR}}/bin/poaswap_self_update.py apply --docs-only --notify
 Nice=15
 TimeoutStartSec=90
 StandardOutput=journal

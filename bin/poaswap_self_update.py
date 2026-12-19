@@ -207,7 +207,12 @@ def extract_openapi_routes(openapi_doc: Dict[str, Any]) -> List[Dict[str, str]]:
     return routes
 
 
-def fetch_live_poaswap_snapshot(*, origin: str = POASWAP_ORIGIN, include_minepoa: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+def fetch_live_poaswap_snapshot(
+    *,
+    origin: str = POASWAP_ORIGIN,
+    include_minepoa: bool = True,
+    include_poa_mjs: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Fetch live POASwap.io contract metadata (`health`, `mcp.json`, `openapi.json`, `limits`, `llms.txt`).
     Returns `(normalized_snapshot, raw_artifacts)`.
@@ -227,6 +232,7 @@ def fetch_live_poaswap_snapshot(*, origin: str = POASWAP_ORIGIN, include_minepoa
         llms_txt = ""
 
     minepoa_facts: Dict[str, Any] = {}
+    poa_mjs_txt = ""
     if include_minepoa:
         c_nf, nf, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/network-facts", timeout=6.0)
         if c_nf == 200 and isinstance(nf, dict):
@@ -236,6 +242,11 @@ def fetch_live_poaswap_snapshot(*, origin: str = POASWAP_ORIGIN, include_minepoa
                 "engine_sha256": nf.get("engine_sha256"),
                 "params_sha256": nf.get("params_sha256"),
             }
+        if include_poa_mjs:
+            try:
+                poa_mjs_txt = _fetch_text_retry(f"{MINEPOA_BASE}/client/poa.mjs", label="/client/poa.mjs", timeout=10.0, attempts=1)
+            except Exception:
+                poa_mjs_txt = ""
 
     info = openapi_doc.get("info") if isinstance(openapi_doc.get("info"), dict) else {}
     routes = extract_openapi_routes(openapi_doc)
@@ -263,19 +274,22 @@ def fetch_live_poaswap_snapshot(*, origin: str = POASWAP_ORIGIN, include_minepoa
         "openapi_surface_sha256": _sha256_text(surface_canonical),
         "llms_sha256": _sha256_text(llms_txt) if llms_txt else None,
         "llms_bytes": len(llms_txt.encode("utf-8")) if llms_txt else 0,
+        "poa_mjs_sha256": _sha256_text(poa_mjs_txt) if poa_mjs_txt else None,
         "sdk": info.get("x-sdk") if isinstance(info.get("x-sdk"), dict) else {},
         "installed_poascan_version": _installed_poascan_version(),
         "webhook_signature": info.get("x-webhook-signature") if isinstance(info.get("x-webhook-signature"), dict) else {},
         "limits": limits,
         "minepoa": minepoa_facts,
     }
-    raw_artifacts = {
+    raw_artifacts: Dict[str, Any] = {
         "health.json": json.dumps(health, indent=2) + "\n",
         "mcp.json": json.dumps(mcp_meta, indent=2) + "\n",
         "openapi.json": json.dumps(openapi_doc, indent=2) + "\n",
         "limits.json": json.dumps(limits, indent=2) + "\n",
         "llms.txt": llms_txt,
     }
+    if poa_mjs_txt:
+        raw_artifacts["poa.mjs"] = poa_mjs_txt
     return snapshot, raw_artifacts
 
 
@@ -447,6 +461,7 @@ def _save_snapshot_state(snapshot: Dict[str, Any], state_dir: Optional[Path] = N
             "openapi_surface_sha256": snapshot.get("openapi_surface_sha256"),
             "llms_sha256": snapshot.get("llms_sha256"),
             "llms_bytes": snapshot.get("llms_bytes"),
+            "poa_mjs_sha256": snapshot.get("poa_mjs_sha256"),
             "installed_poascan_version": snapshot.get("installed_poascan_version"),
             "minepoa": snapshot.get("minepoa") or {},
         },
@@ -578,7 +593,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_sync_docs(args: argparse.Namespace) -> int:
-    snap, raw = fetch_live_poaswap_snapshot()
+    snap, raw = fetch_live_poaswap_snapshot(include_poa_mjs=True)
     drift = detect_upstream_drift(snap)
     ref_path = write_upstream_artifacts(snap, raw, drift, update_baseline=bool(args.update_baseline))
     _save_snapshot_state(snap)
@@ -597,9 +612,15 @@ def cmd_sync_docs(args: argparse.Namespace) -> int:
 
 
 def cmd_apply(args: argparse.Namespace) -> int:
-    snap, raw = fetch_live_poaswap_snapshot()
+    snap, raw = fetch_live_poaswap_snapshot(include_poa_mjs=True)
     drift = detect_upstream_drift(snap)
     if not drift["needs_docs_sync"] and not args.force:
+        if raw.get("poa.mjs"):
+            prev_st = load_sync_state()
+            if snap.get("poa_mjs_sha256") and prev_st.get("poa_mjs_sha256") != snap.get("poa_mjs_sha256"):
+                _atomic_write_text(upstream_dir() / "poa.mjs", raw["poa.mjs"], mode=0o644)
+                prev_st["poa_mjs_sha256"] = snap["poa_mjs_sha256"]
+                save_sync_state(prev_st)
         print(json.dumps({
             "ok": True,
             "updated": False,
@@ -806,7 +827,7 @@ def compute_drift(prev: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
 
 
 def cmd_sync_repo(args: argparse.Namespace) -> int:
-    snap, _ = fetch_live_poaswap_snapshot()
+    snap, _ = fetch_live_poaswap_snapshot(include_poa_mjs=False)
     prev = load_repo_manifest(REPO_ROOT)
     drift = compute_drift(prev, snap)
     res = sync_repo_artifacts(snap, drift, repo_root=REPO_ROOT, force=bool(args.force))

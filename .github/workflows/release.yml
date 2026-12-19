@@ -37,7 +37,7 @@ jobs:
           for f in bin/*.sh; do
             bash -n "$f"
           done
-          python -m py_compile bin/*.py tests/*.py
+          python -m py_compile bin/*.py hermes_plugin/poaswap-inline/__init__.py tests/*.py
           python -m unittest discover -s tests -v
           python tests/secret_scan.py .
 

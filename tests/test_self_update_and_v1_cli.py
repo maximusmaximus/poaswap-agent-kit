@@ -1944,6 +1944,78 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 else:
                     os.environ["POASWAP_HOME"] = old_env
 
+    def test_sync_repo_artifacts_anchors_and_ci_cd_guards(self) -> None:
+        """
+        Verify CI/CD upstream sync & Raspberry Pi CD rollback/reload guards:
+        1. `sync_repo_artifacts` deterministically updates manifest, protocol reference, SKILL.md,
+           and SOUL.md anchors while enforcing SOUL.md <= 8500 UTF-8 bytes.
+        2. Commit-only upstream redeploy skips writes (`updated=False`) unless `force=True`.
+        3. Live repo SOUL.md & SKILL.md have valid UPSTREAM-SYNC anchors and SOUL.md <= 8500 bytes.
+        4. `poaswap_autoupdate.sh` enforces bash -n, py_compile, bin/*.py gateway reload, and post-deploy rollback.
+        """
+        import poaswap_self_update as su
+
+        live_soul = (REPO_ROOT / "SOUL.md").read_text(encoding="utf-8")
+        live_skill = (REPO_ROOT / "skills" / "poaswap-trade" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn(su.UPSTREAM_START_TAG, live_soul)
+        self.assertIn(su.UPSTREAM_END_TAG, live_soul)
+        self.assertIn(su.UPSTREAM_START_TAG, live_skill)
+        self.assertIn(su.UPSTREAM_END_TAG, live_skill)
+        self.assertLessEqual(len(live_soul.encode("utf-8")), 8500)
+
+        autoupdate_sh = (REPO_ROOT / "bin" / "poaswap_autoupdate.sh").read_text(encoding="utf-8")
+        self.assertIn("bash -n", autoupdate_sh)
+        self.assertIn("py_compile", autoupdate_sh)
+        self.assertIn("bin/.*\\.py$", autoupdate_sh)
+        self.assertIn("post_activate_health_check", autoupdate_sh)
+        self.assertIn("rollback_to_prev", autoupdate_sh)
+
+        with tempfile.TemporaryDirectory() as td:
+            tr = Path(td)
+            (tr / "skills" / "poaswap-trade" / "references").mkdir(parents=True)
+            (tr / "SOUL.md").write_text(live_soul, encoding="utf-8")
+            (tr / "skills" / "poaswap-trade" / "SKILL.md").write_text(live_skill, encoding="utf-8")
+
+            snap1 = {
+                "fetched_at": 1797631200,
+                "origin": "https://poaswap.io",
+                "api_version": "1.1.26",
+                "commit": "abcdef1234567890",
+                "route_count": 2,
+                "routes": [
+                    {"method": "GET", "path": "/health", "summary": "Health"},
+                    {"method": "GET", "path": "/book", "summary": "Order book"},
+                ],
+                "route_keys": ["GET /book", "GET /health"],
+                "mcp_tool_count": 2,
+                "mcp_tools": ["book", "health"],
+                "openapi_surface_sha256": "surf_hash_1",
+                "llms_sha256": "llms_hash_1",
+                "llms_bytes": 32000,
+                "minepoa": {"chain_id": "poa-mainnet-1", "open_epoch": 220, "engine_sha256": "e" * 64, "params_sha256": "p" * 64},
+            }
+            drift1 = su.compute_drift({}, snap1)
+            r1 = su.sync_repo_artifacts(snap1, drift1, repo_root=tr, force=False)
+            self.assertTrue(r1["updated"])
+            self.assertIn("upstream/manifest.json", r1["updated_files"])
+            self.assertIn("skills/poaswap-trade/references/UPSTREAM_POASWAP_PROTOCOL.md", r1["updated_files"])
+            self.assertIn("skills/poaswap-trade/SKILL.md", r1["updated_files"])
+            self.assertIn("SOUL.md", r1["updated_files"])
+            updated_soul = (tr / "SOUL.md").read_text(encoding="utf-8")
+            self.assertIn("v1.1.26", updated_soul)
+            self.assertLessEqual(len(updated_soul.encode("utf-8")), 8500)
+
+            # Commit-only redeploy (same version, surface, llms, pins) skips write unless force=True
+            snap2 = dict(snap1)
+            snap2["commit"] = "9999998888887777"
+            prev_m = su.load_repo_manifest(tr)
+            drift2 = su.compute_drift(prev_m, snap2)
+            r2 = su.sync_repo_artifacts(snap2, drift2, repo_root=tr, force=False)
+            self.assertFalse(r2["updated"])
+            r2_force = su.sync_repo_artifacts(snap2, drift2, repo_root=tr, force=True)
+            self.assertTrue(r2_force["updated"])
+            self.assertEqual(su.load_repo_manifest(tr)["commit"], "999999888888")
+
 
 if __name__ == "__main__":
     unittest.main()

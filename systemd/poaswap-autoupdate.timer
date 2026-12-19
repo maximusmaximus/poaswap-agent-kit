@@ -1,10 +1,10 @@
 [Unit]
-Description=Run POASWAP-AGENT Auto-Updater every 30 minutes (and 5m after boot)
+Description=Run POASWAP-AGENT Auto-Updater every 15 minutes (and 5m after boot)
 
 [Timer]
 OnBootSec=5min
-OnUnitActiveSec=30min
-RandomizedDelaySec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=1min
 Persistent=true
 Unit=poaswap-autoupdate.service
 

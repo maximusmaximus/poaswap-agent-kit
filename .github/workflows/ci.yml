@@ -43,8 +43,8 @@ jobs:
             bash -n "$f"
           done
 
-      - name: Compile-check Python scripts and tests
-        run: python -m py_compile bin/*.py tests/*.py
+      - name: Compile-check Python scripts, inline plugin, and tests
+        run: python -m py_compile bin/*.py hermes_plugin/poaswap-inline/__init__.py tests/*.py
 
       - name: Run full unit test suite
         run: python -m unittest discover -s tests -v
