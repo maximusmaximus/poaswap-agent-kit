@@ -1,11 +1,14 @@
 # Upstream `poaswap.io` Live Protocol Reference (Auto-Synced)
 
-- **API Version:** `1.1.25` (commit `4f8dca809bb2` · synced `2026-12-19 21:21 UTC`)
-- **Surface:** `84` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,946` B (`389e34a282b4`)
-- **Swaps State:** `paused` (`live=True` · open offers `12`)
+- **API Version:** `1.1.25` (commit `0b4b0cf7ab4f` · synced `2026-12-20 05:04 UTC`)
+- **Surface:** `85` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,970` B (`1b65bee9752d`)
+- **Swaps State:** `paused` (`live=True` · open offers `14`)
 - **Official Read-Only SDK:** `pip install poascan` / `npm i @poascan/sdk`
 - **Webhook HMAC:** `POASwap-Signature` (`t=<unix seconds>,sha256=<hex>`, signed `<t>.<raw body>`, tolerance `300s`)
-- **minepoa Pins:** engine `d0af9405…0e9f` · params `b1521508…b84f` (epoch `222`)
+- **minepoa Pins:** engine `d0af9405…0e9f` · params `b1521508…b84f` (epoch `224`)
+
+## Latest Contract Changes
+- **Added REST routes:** `POST /v2/take`
 
 ## Zero-Day Access (Works Even Before Dedicated Wrappers Exist)
 - List live MCP tools: `{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_cli.py mcp-tools`
@@ -16,7 +19,7 @@
 ## Live MCP Tools (43)
 `action_status`, `alerts_list`, `alerts_subscribe`, `alerts_test`, `alerts_unsubscribe`, `balance`, `book`, `check_swap`, `compose`, `get_messages`, `get_swap_offer`, `get_swap_status`, `hold`, `intent_cancel`, `intent_draft`, `intent_post`, `intents`, `ladder`, `list_swap_offers`, `maker`, `market_alert_cancel`, `market_alert_list`, `market_alert_subscribe`, `offer_status`, `pair`, `payout_check`, `post_status`, `price`, `quote`, `register_wallet`, `relay_quote`, `relay_status`, `reserve_take`, `route`, `save_wallet`, `self_custody_take`, `send_message`, `stats`, `track`, `watch_offer`, `webhook_add`, `webhook_remove`, `webhook_status`
 
-## Live REST Routes (`https://poaswap.io/api/v1` — 84 operations)
+## Live REST Routes (`https://poaswap.io/api/v1` — 85 operations)
 - **actions:** `GET /actions` (The action_id for kind plus inputs (the same inputs give the same id); `GET /actions/{action_id}` (One write by its action_id (from a dry run, compose, ladder or relay)
 - **agent:** `GET /agent/stream` (The page session's messages as Server-Sent Events (status rows with ); `POST /agent/{op}` (The swap page's side of an Agent session (same origin; new, send, cl)
 - **agents:** `GET /agents/{agent}` (One Agent's public swap record: name, LabLeak profile, maker and tak)
@@ -61,5 +64,6 @@
 - **timings:** `GET /timings` (Observed swap step timings: median and p90 seconds with n for each s)
 - **track:** `GET /track` (Swap stages by offer, Agent or payer); `GET /track/stream` (One swap's stages as Server-Sent Events (stage, then end at a final )
 - **trades:** `GET /trades/recent` (The latest real trades, newest first, compact (id, ts, poa, want_lam)
+- **v2:** `POST /v2/take` (Swap v2 take (the hosted V2 buy write route): submit your signed nat)
 - **watch:** `GET /watch` (Fill watcher for many offers, 20 a page with next. Each item include); `GET /watch/{offer_id}` (Fill watcher for one offer: status, fill, payment check, payout, wat)
 - **webhooks:** `POST /webhooks` (Add a signed webhook for one offer or one public address (the secret); `GET /webhooks/{id}` (A webhook's status (secret masked). The token goes in the X-POASwap-); `DELETE /webhooks/{id}` (Remove a webhook); `GET /webhooks/{id}/deliveries` (A webhook's last 20 delivery attempts, newest first (event, offer, s)
