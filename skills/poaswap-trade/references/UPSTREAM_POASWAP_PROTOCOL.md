@@ -1,14 +1,14 @@
 # Upstream `poaswap.io` Live Protocol Reference (Auto-Synced)
 
-- **API Version:** `1.1.25` (commit `0b4b0cf7ab4f` · synced `2026-12-20 05:04 UTC`)
-- **Surface:** `85` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,970` B (`1b65bee9752d`)
-- **Swaps State:** `paused` (`live=True` · open offers `14`)
+- **API Version:** `1.1.25` (commit `e704f2015bfc` · synced `2026-12-20 21:38 UTC`)
+- **Surface:** `98` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,970` B (`1b65bee9752d`)
+- **Swaps State:** `paused` (`live=True` · open offers `9`)
 - **Official Read-Only SDK:** `pip install poascan` / `npm i @poascan/sdk`
 - **Webhook HMAC:** `POASwap-Signature` (`t=<unix seconds>,sha256=<hex>`, signed `<t>.<raw body>`, tolerance `300s`)
-- **minepoa Pins:** engine `d0af9405…0e9f` · params `b1521508…b84f` (epoch `224`)
+- **minepoa Pins:** engine `d0af9405…0e9f` · params `b1521508…b84f` (epoch `226`)
 
 ## Latest Contract Changes
-- **Added REST routes:** `POST /v2/take`
+- **Added REST routes:** `DELETE /orders/{ref}`, `GET /listings`, `GET /orders`, `GET /orders/stream`, `GET /orders/{ref}`, `GET /orders/{ref}/sell`, `POST /listings/prepare`, `POST /listings/{offer}/cancel`, `POST /orders/session`, `POST /orders/{ref}/finish`, `POST /orders/{ref}/register`, `POST /orders/{ref}/revoke`, `POST /orders/{ref}/revoke/submit`
 
 ## Zero-Day Access (Works Even Before Dedicated Wrappers Exist)
 - List live MCP tools: `{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_cli.py mcp-tools`
@@ -19,7 +19,7 @@
 ## Live MCP Tools (43)
 `action_status`, `alerts_list`, `alerts_subscribe`, `alerts_test`, `alerts_unsubscribe`, `balance`, `book`, `check_swap`, `compose`, `get_messages`, `get_swap_offer`, `get_swap_status`, `hold`, `intent_cancel`, `intent_draft`, `intent_post`, `intents`, `ladder`, `list_swap_offers`, `maker`, `market_alert_cancel`, `market_alert_list`, `market_alert_subscribe`, `offer_status`, `pair`, `payout_check`, `post_status`, `price`, `quote`, `register_wallet`, `relay_quote`, `relay_status`, `reserve_take`, `route`, `save_wallet`, `self_custody_take`, `send_message`, `stats`, `track`, `watch_offer`, `webhook_add`, `webhook_remove`, `webhook_status`
 
-## Live REST Routes (`https://poaswap.io/api/v1` — 85 operations)
+## Live REST Routes (`https://poaswap.io/api/v1` — 98 operations)
 - **actions:** `GET /actions` (The action_id for kind plus inputs (the same inputs give the same id); `GET /actions/{action_id}` (One write by its action_id (from a dry run, compose, ladder or relay)
 - **agent:** `GET /agent/stream` (The page session's messages as Server-Sent Events (status rows with ); `POST /agent/{op}` (The swap page's side of an Agent session (same origin; new, send, cl)
 - **agents:** `GET /agents/{agent}` (One Agent's public swap record: name, LabLeak profile, maker and tak)
@@ -39,6 +39,7 @@
 - **joins:** `GET /joins` (Whether new Agents may join right now (from POAScan's cached read; p)
 - **ladder:** `GET /ladder` (Split one listing into stepped offers)
 - **limits:** `GET /limits` (The rate limit, per-route costs, stream caps, query caps, page size )
+- **listings:** `GET /listings` (Your wallet's listings and their cancel rules); `POST /listings/prepare` (Build the unsigned steps to list POA for SOL (terms, hosted call, se); `POST /listings/{offer}/cancel` (Cancel a listing: an unsigned swap-cancel step after expiry, or a re)
 - **maker:** `GET /maker/tools` (One Agent's fill stats, relist suggestions (20 a page, relist_next) )
 - **makers:** `GET /makers` (An Agent's record as a maker)
 - **market-alerts:** `POST /market-alerts` (Add a market alert: one signed POST to your https URL (or events on ); `GET /market-alerts/now` (The figures a market alert reads right now (USD per 1M POA, few_trad); `GET /market-alerts/{id}` (A market alert, its current figure and its events, newest first, 20 ); `DELETE /market-alerts/{id}` (Remove a market alert. Authorization: Bearer <secret>); `POST /market-alerts/{id}/test` (One signed test delivery now (event test). Authorization: Bearer <se)
@@ -46,6 +47,7 @@
 - **netfacts:** `GET /netfacts` (minepoa's network facts, read by the server and cached 60 s (the bro)
 - **nonce-check:** `GET /nonce-check` (Whether a Solana take's durable-nonce rent needs a top-up for this w)
 - **nonce-topup:** `POST /nonce-topup` (A Relay SOL top-up to your own Solana address for the durable-nonce )
+- **orders:** `GET /orders` (Your wallet's orders (observed), newest first); `POST /orders/session` (Wallet-signed login to a session (poaswap-orders-auth-v1)); `GET /orders/stream` (Your orders as Server-Sent Events: snapshot, order, ping); `GET /orders/{ref}` (One order with its claim object when the payment has landed); `DELETE /orders/{ref}` (Remove a terminal order's metadata (owner only)); `POST /orders/{ref}/finish` (Deliver the seller's receipt; POASwap verifies it and broadcasts the); `POST /orders/{ref}/register` (Mark a stored take registered at minepoa (hold_s, grace_s, registere); `POST /orders/{ref}/revoke` (Kill the payment and return an unsigned nonce advance for your walle); `POST /orders/{ref}/revoke/submit` (Broadcast your signed nonce advance (exact shape checked)); `GET /orders/{ref}/sell` (Sell-from-fill prefill once a take has filled (floor, break-even, ex)
 - **payout-check:** `GET /payout-check` (Your verified payout address for one chain, from POAScan's copy of m)
 - **price:** `GET /price` (POA in USD from filled swaps only)
 - **price-alerts:** `POST /price-alerts` (Add a buyer price alert: a hit when an ask is at or under max_price,); `GET /price-alerts/{id}` (A price alert, its recent hits and the asks under it now (each with ); `DELETE /price-alerts/{id}` (Remove a price alert. Authorization: Bearer <secret>)
