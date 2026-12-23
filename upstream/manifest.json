@@ -1,10 +1,10 @@
 {
   "origin": "https://poaswap.io",
   "api_version": "1.1.25",
-  "commit": "e704f2015bfc",
-  "synced_at": 1797802711,
-  "synced_date": "2026-12-20",
-  "route_count": 98,
+  "commit": "bb43c41152ca",
+  "synced_at": 1798066715,
+  "synced_date": "2026-12-23",
+  "route_count": 99,
   "route_keys": [
     "GET /",
     "GET /actions",
@@ -21,6 +21,7 @@
     "GET /book",
     "GET /book/deltas",
     "GET /book/deltas/stream",
+    "POST /book/listed",
     "GET /candles",
     "GET /check",
     "GET /compose",
@@ -151,12 +152,12 @@
     "webhook_remove",
     "webhook_status"
   ],
-  "openapi_surface_sha256": "1ba9b44924e2ca6cab9653c39bae748e0850aabcb463e2b5e3ef6f6a1793f942",
-  "llms_sha256": "1b65bee9752d8129680f7bcb9edd17ecaa36e76847123c6340140549de7e2d47",
-  "llms_bytes": 32970,
+  "openapi_surface_sha256": "9efebc1de95efcace328d2438836a73751170f82fa0e89b37397c7c142806643",
+  "llms_sha256": "9511835aef842e0d7005cb0e22179404d2843a883977338d86cd3efe931c262a",
+  "llms_bytes": 32722,
   "minepoa": {
     "chain_id": "poa-mainnet-1",
-    "open_epoch": 226,
+    "open_epoch": 239,
     "engine_sha256": "d0af9405a7b00871be3e8aa9eac81f1be099e82b73f9250f96312fa871850e9f",
     "params_sha256": "b152150853616683955b4ded129f6089413f49c6665b97585709805bf71ab84f"
   }

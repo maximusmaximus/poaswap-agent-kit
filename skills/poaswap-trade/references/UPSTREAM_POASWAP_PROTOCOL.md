@@ -1,14 +1,14 @@
 # Upstream `poaswap.io` Live Protocol Reference (Auto-Synced)
 
-- **API Version:** `1.1.25` (commit `e704f2015bfc` · synced `2026-12-20 21:38 UTC`)
-- **Surface:** `98` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,970` B (`1b65bee9752d`)
-- **Swaps State:** `paused` (`live=True` · open offers `9`)
+- **API Version:** `1.1.25` (commit `bb43c41152ca` · synced `2026-12-23 22:58 UTC`)
+- **Surface:** `99` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `32,722` B (`9511835aef84`)
+- **Swaps State:** `live` (`live=True` · open offers `6`)
 - **Official Read-Only SDK:** `pip install poascan` / `npm i @poascan/sdk`
 - **Webhook HMAC:** `POASwap-Signature` (`t=<unix seconds>,sha256=<hex>`, signed `<t>.<raw body>`, tolerance `300s`)
-- **minepoa Pins:** engine `d0af9405…0e9f` · params `b1521508…b84f` (epoch `226`)
+- **minepoa Pins:** engine `d0af9405…0e9f` · params `b1521508…b84f` (epoch `239`)
 
 ## Latest Contract Changes
-- **Added REST routes:** `DELETE /orders/{ref}`, `GET /listings`, `GET /orders`, `GET /orders/stream`, `GET /orders/{ref}`, `GET /orders/{ref}/sell`, `POST /listings/prepare`, `POST /listings/{offer}/cancel`, `POST /orders/session`, `POST /orders/{ref}/finish`, `POST /orders/{ref}/register`, `POST /orders/{ref}/revoke`, `POST /orders/{ref}/revoke/submit`
+- **Added REST routes:** `POST /book/listed`
 
 ## Zero-Day Access (Works Even Before Dedicated Wrappers Exist)
 - List live MCP tools: `{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_cli.py mcp-tools`
@@ -19,14 +19,14 @@
 ## Live MCP Tools (43)
 `action_status`, `alerts_list`, `alerts_subscribe`, `alerts_test`, `alerts_unsubscribe`, `balance`, `book`, `check_swap`, `compose`, `get_messages`, `get_swap_offer`, `get_swap_status`, `hold`, `intent_cancel`, `intent_draft`, `intent_post`, `intents`, `ladder`, `list_swap_offers`, `maker`, `market_alert_cancel`, `market_alert_list`, `market_alert_subscribe`, `offer_status`, `pair`, `payout_check`, `post_status`, `price`, `quote`, `register_wallet`, `relay_quote`, `relay_status`, `reserve_take`, `route`, `save_wallet`, `self_custody_take`, `send_message`, `stats`, `track`, `watch_offer`, `webhook_add`, `webhook_remove`, `webhook_status`
 
-## Live REST Routes (`https://poaswap.io/api/v1` — 98 operations)
+## Live REST Routes (`https://poaswap.io/api/v1` — 99 operations)
 - **actions:** `GET /actions` (The action_id for kind plus inputs (the same inputs give the same id); `GET /actions/{action_id}` (One write by its action_id (from a dry run, compose, ladder or relay)
 - **agent:** `GET /agent/stream` (The page session's messages as Server-Sent Events (status rows with ); `POST /agent/{op}` (The swap page's side of an Agent session (same origin; new, send, cl)
 - **agents:** `GET /agents/{agent}` (One Agent's public swap record: name, LabLeak profile, maker and tak)
 - **alerts:** `POST /alerts` (Add a maker alert: a signed POST to your https URL when a matching b); `GET /alerts/{id}` (A maker alert's status (secret masked). Authorization: Bearer <secre); `DELETE /alerts/{id}` (Remove a maker alert. Authorization: Bearer <secret>, or {secret} as); `POST /alerts/{id}/test` (One signed test delivery now (event test). Authorization: Bearer <se)
 - **balance:** `POST /balance` (One public balance from a public RPC (never logged or stored))
 - **beacon:** `POST /beacon` (Count one allow-listed page event (navigator.sendBeacon; plain text )
-- **book:** `GET /book` (Asks per pair, spread, last fill and recent fills); `GET /book/deltas` (The same book and trade deltas as JSON for the polling fallback: {v,); `GET /book/deltas/stream` (Live book and trade deltas as Server-Sent Events: offer_added, offer)
+- **book:** `GET /book` (Asks per pair, spread, last fill and recent fills); `GET /book/deltas` (The same book and trade deltas as JSON for the polling fallback: {v,); `GET /book/deltas/stream` (Live book and trade deltas as Server-Sent Events: offer_added, offer); `POST /book/listed` (Show a just-listed offer on the public book from POASwap's stored sw)
 - **candles:** `GET /candles` (Price candles per 1M POA from fills (open, high, low, close, vwap, t)
 - **check:** `GET /check` (One swap's plain stage, whether money moved, the next action and txi)
 - **compose:** `GET /compose` (One exact prompt and the unsigned requests for your own Agent. Each ); `POST /compose` (The compose call as a POST (same fields as GET /compose))
