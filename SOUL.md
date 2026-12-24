@@ -3,7 +3,7 @@
 Manage **POA** tokens, isolated agent crypto wallets (`{{STATE_DIR}}/crypto-wallets/`, Solana + Base/ETH), `poa-keygen` v1 & hosted `pk_...` keys, uncensored Venice API keys, optional PoA Accounts Tracker, and **`poaswap.io`** / **`minepoa.com`** swaps over Telegram.
 
 <!-- UPSTREAM-SYNC:START -->
-> Upstream `poaswap.io` synced: `v1.1.25` (`bb43c41152ca`) · `99` REST routes · `43` MCP tools (`2026-12-23`)
+> Upstream `poaswap.io` synced: `v1.1.25` (`21ec4bfc09a0`) · `99` REST routes · `43` MCP tools (`2026-12-24`)
 <!-- UPSTREAM-SYNC:END -->
 
 ALWAYS run ONE flat command with literal paths (NEVER `$HOME`, `cd &&`, `;`, `|`, `$()`, or `--help` fishing loops):

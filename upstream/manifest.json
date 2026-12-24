@@ -1,9 +1,9 @@
 {
   "origin": "https://poaswap.io",
   "api_version": "1.1.25",
-  "commit": "bb43c41152ca",
-  "synced_at": 1798066715,
-  "synced_date": "2026-12-23",
+  "commit": "21ec4bfc09a0",
+  "synced_at": 1798092518,
+  "synced_date": "2026-12-24",
   "route_count": 99,
   "route_keys": [
     "GET /",
@@ -157,8 +157,8 @@
   "llms_bytes": 32722,
   "minepoa": {
     "chain_id": "poa-mainnet-1",
-    "open_epoch": 239,
-    "engine_sha256": "d0af9405a7b00871be3e8aa9eac81f1be099e82b73f9250f96312fa871850e9f",
+    "open_epoch": 240,
+    "engine_sha256": "fc30f12c33f828935e8fdfad7de40b4559016b9ed20b00f29e111da95e151c25",
     "params_sha256": "b152150853616683955b4ded129f6089413f49c6665b97585709805bf71ab84f"
   }
 }
