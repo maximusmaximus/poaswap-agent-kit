@@ -55,6 +55,7 @@ from poa_crypto import (
     sign_poaswap_intent,
     sign_swap_cancel_tx,
     sign_swap_fill_tx,
+    sign_swap_fill_v2_tx,
     sign_swap_offer_tx,
     verify_swap_receipt_offline,
 )
@@ -96,6 +97,8 @@ EMBLEM_API_BASE = "https://api.emblemvault.ai"
 EMBLEM_POA_APP_ID = "3c027687-96e2-4146-8390-63b92917498a"
 SOLANA_RPC_URL = os.environ.get("SOLANA_RPC_URL", "https://api.mainnet-beta.solana.com")
 SYSTEM_PROGRAM_ID = b"\x00" * 32
+SWAP_V2_CUTOFF_S = {"solana": 900, "ethereum": 3600, "base": 3600}
+ACTIVE_TAKE_STAGES = ("awaiting_receipt", "receipt_ready", "broadcast_sent", "v2_reserved", "v2_broadcast", "v2_landed")
 
 
 def make_idempotency_key(prefix: str, parts: List[str]) -> str:
@@ -109,15 +112,19 @@ def make_idempotency_key(prefix: str, parts: List[str]) -> str:
 def preflight_write_safety(
     *,
     require_swaps_live: bool = True,
+    allow_v2: bool = False,
     hosted_api_key: Optional[str] = None,
 ) -> Tuple[bool, str, Dict[str, Any]]:
     """
     Mandatory pre-write safety check per poaswap.io/llms.txt & minepoa.com/go.md:
-    1. Swaps must be `available: true` on poaswap.io/api/v1/swaps/status.
+    1. Swaps must be `available: true` on poaswap.io/api/v1/swaps/status — OR, when
+       `allow_v2=True` and v1 reports `v1_off`/`upgrading`, `/health` must report
+       `swaps.v2_write_ok: true` (returns `(True, "OK_V2", diag)`).
     2. No active critical or pause notice on minepoa.com/api/notices.
     3. For hosted writes, minepoa.com/api/hosted/me must answer 200 with no pause system_notice.
     """
     diag: Dict[str, Any] = {}
+    ok_label = "OK"
     if require_swaps_live:
         c_sw, sw = 0, {}
         for att in range(3):
@@ -143,13 +150,18 @@ def preflight_write_safety(
                 diag["v2_take_ok"] = bool((sw or {}).get("v2_take_ok") or (hl_sw or {}).get("v2_take_ok"))
                 since_pt = str(((sw or {}).get("since") or {}).get("pt") or "")
                 since_s = f" since {since_pt}" if since_pt else ""
-                if v2_ok:
+                if v2_ok and allow_v2:
+                    ok_label = "OK_V2"
+                elif v2_ok:
                     return (
                         False,
                         f"SWAPS_UPGRADING_V2: Swap v1 is paused (v1_off{since_s}) while Swap v2 is live (v2_write_ok: true). 0 funds spent — migrate to Swap v2 before placing new swaps.",
                         diag,
                     )
-            return False, f"SWAPS_UNAVAILABLE: {reason}", diag
+                else:
+                    return False, f"SWAPS_UNAVAILABLE: {reason}", diag
+            else:
+                return False, f"SWAPS_UNAVAILABLE: {reason}", diag
 
     c_n, notices, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/notices", timeout=6.0)
     if c_n == 200 and isinstance(notices, dict):
@@ -176,7 +188,7 @@ def preflight_write_safety(
                 diag["blocking_system_notice"] = sn
                 return False, f"SYSTEM_NOTICE_STOP: {sn.get('msg') or sev}", diag
 
-    return True, "OK", diag
+    return True, ok_label, diag
 
 
 def _handle_hosted_response(
@@ -257,13 +269,18 @@ def cmd_offer_create(args: argparse.Namespace) -> int:
         params={"to": pay_to, "ttl": ttl, "memo": memo, "idem": idem},
     )
 
+    req_ver = str(getattr(args, "version", "auto") or "auto").lower()
+    use_v2 = req_ver == "2" or (req_ver == "auto" and asset.upper() in ("SOL", "ETH"))
     if args.dry_run or not args.confirm:
-        ok_pre, pre_msg, pre_diag = preflight_write_safety(require_swaps_live=True, hosted_api_key=doc["api_key"])
-        tok = mint_token(binding, summary=f"Sell {format_poa_human(amt_norm)} POA for {want_amt} {asset} on {chain}") if ok_pre else None
+        ok_pre, pre_msg, pre_diag = preflight_write_safety(require_swaps_live=True, allow_v2=use_v2, hosted_api_key=doc["api_key"])
+        if pre_msg == "OK_V2":
+            use_v2 = True
+        tok = mint_token(binding, summary=f"Sell {format_poa_human(amt_norm)} POA for {want_amt} {asset} on {chain}" + (" (v2)" if use_v2 else "")) if ok_pre else None
         out = {
             "ok": ok_pre,
             "dry_run": True,
             "preflight": pre_msg,
+            "swap_version": 2 if use_v2 else 1,
             "account": alias,
             "amount_poa": amt_norm,
             "want": {"chain": chain, "asset": asset, "amount": want_amt, "to": pay_to},
@@ -277,9 +294,10 @@ def cmd_offer_create(args: argparse.Namespace) -> int:
             if not ok_pre:
                 notify_process_failed("Sell Offer Preflight", error_code="PREFLIGHT_BLOCKED", reason=pre_msg)
             else:
+                v_lbl = "Swap v2 · attested release (no receipt needed after posting)" if use_v2 else "Swap v1 · receipt release"
                 card = (
                     f"🏷️ Verify Sell POA Offer (Dry Run)\n"
-                    f"• Account: {alias} [hosted]\n"
+                    f"• Account: {alias} [hosted] · {v_lbl}\n"
                     f"• Lock Escrow: {format_poa_human(amt_norm)} POA\n"
                     f"• Want: {format_asset_human(want_amt)} {asset} ({chain})\n"
                     f"• Pay To: {short_id(pay_to, 8, 5)} ({payout_info.get('state', 'check')})\n"
@@ -294,7 +312,7 @@ def cmd_offer_create(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
         return 2
 
-    ok_pre, pre_msg, _ = preflight_write_safety(require_swaps_live=True, hosted_api_key=doc["api_key"])
+    ok_pre, pre_msg, _ = preflight_write_safety(require_swaps_live=True, allow_v2=use_v2, hosted_api_key=doc["api_key"])
     if not ok_pre:
         print(json.dumps({"ok": False, "code": "PREFLIGHT_BLOCKED", "error": pre_msg}, indent=2))
         return 2
@@ -302,7 +320,10 @@ def cmd_offer_create(args: argparse.Namespace) -> int:
     if args.notify:
         notify_process_started("Post Swap Sell Offer", wallet=alias, details=f"{format_poa_human(amt_norm)} POA -> {want_amt} {asset} ({chain})")
 
-    q = urllib.parse.urlencode({"amount": amt_norm, "chain": chain, "asset": asset, "want_amount": want_amt, "to": pay_to, "ttl": ttl, "memo": memo})
+    q_params: Dict[str, Any] = {"amount": amt_norm, "chain": chain, "asset": asset, "want_amount": want_amt, "to": pay_to, "ttl": ttl, "memo": memo}
+    if use_v2:
+        q_params["v"] = "2"
+    q = urllib.parse.urlencode(q_params)
     c, resp, _ = http_request_json(
         "GET",
         f"{MINEPOA_BASE}/api/hosted/swap-offer?{q}",
@@ -725,13 +746,24 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
     if not pay_to:
         raise ValueError("Missing --to verified external payout address.")
 
+    from decimal import Decimal
+    from poa_crypto import SWAP_V2_MIN_WANT, SWAP_V2_NATIVE_ASSETS
+
+    req_sc_ver = str(getattr(args, "version", "auto") or "auto").lower()
+    v2_min_ok = (
+        asset.upper() == SWAP_V2_NATIVE_ASSETS.get(chain)
+        and amt_micros >= 1_000_000
+        and Decimal(want_amt) >= Decimal(SWAP_V2_MIN_WANT[chain])
+    )
+    use_sc_v2 = req_sc_ver == "2" or (req_sc_ver == "auto" and v2_min_ok)
+    sc_ver_int = 2 if use_sc_v2 else 1
     binding = canonical_binding(
         op="sc_swap_offer",
         wallet_alias=alias,
         actor=wallet["address"],
         target=f"{chain}:{asset}:{want_amt}",
         amount_micros=amt_micros,
-        params={"to": pay_to, "ttl": ttl, "memo": memo},
+        params={"to": pay_to, "ttl": ttl, "memo": memo, **({"v": 2} if use_sc_v2 else {})},
     )
 
     def _build(n: int, t: int, ps: List[str]) -> Tuple[Dict[str, Any], str]:
@@ -747,10 +779,29 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
             ts=t,
             parents=ps,
             memo=memo,
+            swap_version=2 if use_sc_v2 else None,
+            release="attested" if use_sc_v2 else None,
         )
 
     if args.dry_run or not args.confirm:
-        ok_pre, pre_msg, _ = preflight_write_safety(require_swaps_live=True)
+        ok_pre, pre_msg, _ = preflight_write_safety(require_swaps_live=True, allow_v2=(use_sc_v2 or req_sc_ver == "auto"))
+        if pre_msg == "OK_V2" and not use_sc_v2:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "code": "V2_WANT_BELOW_MIN",
+                        "error": (
+                            f"Swap v1 is paused; Swap v2 on {chain} requires native "
+                            f"{SWAP_V2_NATIVE_ASSETS.get(chain)} >= {SWAP_V2_MIN_WANT.get(chain)} "
+                            f"and >= 1 POA (0 funds spent)."
+                        ),
+                        "confirm_token": None,
+                    },
+                    indent=2,
+                )
+            )
+            return 2
         nonce, ts, parents = resolve_tx_params(wallet["address"])
         if nonce_override is not None:
             nonce = max(1, int(nonce_override))
@@ -764,7 +815,8 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
             dry_endpoint=True,
         )
         ok_all = bool(ok_pre and dry_check["ok"])
-        tok = mint_token(binding, summary=f"Self-custody sell {format_poa_human(amt_norm)} POA -> {want_amt} {asset}") if ok_all else None
+        v_tag = " (v2 attested)" if use_sc_v2 else ""
+        tok = mint_token(binding, summary=f"Self-custody sell {format_poa_human(amt_norm)} POA -> {want_amt} {asset}{v_tag}") if ok_all else None
         if tok:
             now_s = int(time.time())
             _atomic_write_state(
@@ -779,7 +831,8 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
                     "to": pay_to,
                     "ttl": ttl,
                     "memo": memo,
-                    "summary": f"Sell {format_poa_human(amt_norm)} POA -> {want_amt} {asset}",
+                    "version": str(sc_ver_int),
+                    "summary": f"Sell {format_poa_human(amt_norm)} POA -> {want_amt} {asset}{v_tag}",
                     "confirm_token": tok["confirm_token"],
                     "ready": 1,
                     "created_at": now_s,
@@ -790,6 +843,7 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
             "ok": ok_all,
             "dry_run": True,
             "preflight": pre_msg,
+            "swap_version": sc_ver_int,
             "nonce_used": used_nonce,
             "ledger_dry_check": dry_check,
             "wallet": alias,
@@ -800,7 +854,8 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
         }
         print(json.dumps(out, indent=2))
         if args.notify and out["ok"]:
-            send_preset("confirm-swap", text=f"🏷️ Self-Custody Sell Offer (Dry Run ✓)\n• Wallet: {alias}\n• Lock: {format_poa_human(amt_norm)} POA\n• Want: {want_amt} {asset} ({chain})\n• Pay To: {short_id(pay_to, 8, 5)}")
+            v_line = "Swap v2 · Attested release (no seller receipt needed!)" if use_sc_v2 else "Swap v1 · Receipt release"
+            send_preset("confirm-swap", text=f"🏷️ Self-Custody Sell Offer (Dry Run ✓)\n• {v_line}\n• Wallet: {alias}\n• Lock: {format_poa_human(amt_norm)} POA\n• Want: {want_amt} {asset} ({chain})\n• Pay To: {short_id(pay_to, 8, 5)}")
         return 0 if out["ok"] else 2
 
     ok, code, msg = verify_and_consume(args.confirm, binding)
@@ -2044,7 +2099,7 @@ def render_sc_takes_progress_card(
     p90_rcpt = format_countdown(tm.get("take_to_receipt_p90_s"))
     med_fill = format_countdown(tm.get("landed_to_fill_med_s"))
     q_active = buy_queue if (isinstance(buy_queue, dict) and buy_queue.get("active")) else None
-    active = [t for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")]
+    active = [t for t in takes if t.get("stage") in ACTIVE_TAKE_STAGES]
     ready = [t for t in active if t.get("stage") == "receipt_ready"]
     recent_done = [
         t for t in takes
@@ -2072,7 +2127,7 @@ def render_sc_takes_progress_card(
             rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
         return "\n".join(lines), rows, False
 
-    unpaid = sum(1 for t in active if not t.get("broadcast"))
+    unpaid = sum(1 for t in active if not t.get("broadcast") and t.get("stage") not in ("v2_broadcast", "v2_landed"))
     head_icon = "⚡" if ready else "⏳"
     spend_note = f"0 {active[0].get('asset', 'SOL')} spent yet" if unpaid == len(active) else "payment sent"
     lines = [f"{head_icon} Live POA Buy Progress ({len(active)} active · {spend_note})"]
@@ -2084,6 +2139,16 @@ def render_sc_takes_progress_card(
         if st == "receipt_ready":
             hu = int(t.get("hold_until") or (now_s + 1800))
             st_lbl = f"⚡ Receipt verified! {format_countdown(hu - now_s)} left (~{format_clock_hm(hu)})"
+        elif st == "v2_reserved":
+            age_s = max(0, now_s - int(t.get("created_at") or now_s))
+            ttl_left = max(0, int(t.get("ttl_s") or 900) - age_s)
+            st_lbl = f"v2 reserved — node broadcasting payment ({format_countdown(ttl_left)} window)"
+        elif st == "v2_broadcast":
+            age_s = max(0, now_s - int(t.get("created_at") or now_s))
+            st_lbl = f"📡 v2 payment broadcast {format_countdown(age_s)} ago — awaiting finality (~1–2m)"
+        elif st == "v2_landed":
+            age_s = max(0, now_s - int(t.get("created_at") or now_s))
+            st_lbl = f"⏳ v2 payment landed ({format_countdown(age_s)}) — node writing attested fill"
         elif st == "broadcast_sent":
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
             st_lbl = f"📡 Payment sent {format_countdown(age_s)} ago · typical fill ~{med_fill}"
@@ -2445,6 +2510,7 @@ def _pick_uncontested_book_offers_detailed(
     prefer_fast_makers: bool = True,
     include_voided_makers: bool = False,
     skip_afk_makers: bool = False,
+    require_v2: bool = False,
     state_dir: Optional[Path] = None,
     live_swaps_map: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
@@ -2466,6 +2532,8 @@ def _pick_uncontested_book_offers_detailed(
     for a in asks:
         oid = str(a.get("id") or a.get("offer_id") or "").strip().lower()
         if not oid or oid in excl:
+            continue
+        if require_v2 and int(a.get("v") or 1) != 2:
             continue
         if a.get("takeable") is False or a.get("spoken_for") is True or a.get("held") is True:
             continue
@@ -2730,10 +2798,6 @@ def _inspect_live_offer_for_take(
     state = str(sw.get("state") or "").lower()
     if state != "open":
         raise RuntimeError(f"OFFER_NOT_OPEN: Offer {short_id(oid)} state is '{state}', not 'open'.")
-    now_s = int(time.time())
-    exp_ts = int(sw.get("expires_ts") or 0)
-    if exp_ts and exp_ts <= now_s + 300:
-        raise RuntimeError(f"OFFER_EXPIRING: Offer {short_id(oid)} expires too soon (< 5 min).")
     want = sw.get("want") if isinstance(sw.get("want"), dict) else {}
     w_chain = str(want.get("chain") or "").strip().lower()
     w_asset = str(want.get("asset") or "").strip()
@@ -2742,16 +2806,46 @@ def _inspect_live_offer_for_take(
     if w_chain not in ("solana", "ethereum", "base") or not w_amt or not w_to:
         raise RuntimeError(f"OFFER_UNSUPPORTED_WANT: Unsupported want leg {w_asset} on {w_chain}.")
 
-    # Check live swap-intents (fast 8s timeout; skip when /api/swaps already confirms 0 pending takes)
-    takes_meta = sw.get("takes") if isinstance(sw.get("takes"), dict) else {}
-    if not takes_meta or int(takes_meta.get("pending") or 0) > 0:
-        c_in, intents, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swap-intents/{oid}", timeout=8.0)
-        if c_in == 200 and isinstance(intents, list):
-            for row in intents:
-                if not isinstance(row, dict) or row.get("voided") or row.get("voided_at"):
-                    continue
-                if row.get("broadcast") is True or row.get("receipt_ready") is True:
-                    raise RuntimeError(f"OFFER_SPOKEN_FOR: Offer {short_id(oid)} is already held by another taker.")
+    # Detect Swap v2 (`v: 2, release: "attested"`) from explorer tx body when not carried on /api/swaps row
+    swap_ver = int(sw.get("v") or (cached_offer or {}).get("swap_version") or 0)
+    release_mode = str(sw.get("release") or sw.get("release_mode") or (cached_offer or {}).get("release") or "").lower()
+    if swap_ver == 0:
+        c_tx, tx_doc, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/explorer/tx/{oid}", timeout=6.0)
+        if c_tx == 200 and isinstance(tx_doc, dict):
+            body_tx = tx_doc.get("tx") if isinstance(tx_doc.get("tx"), dict) else tx_doc
+            if int(body_tx.get("v") or 1) == 2:
+                swap_ver = 2
+                release_mode = str(body_tx.get("release") or "attested").lower()
+            else:
+                swap_ver = 1
+                release_mode = "receipt"
+        else:
+            swap_ver = 1
+            release_mode = release_mode or "receipt"
+
+    now_s = int(time.time())
+    exp_ts = int(sw.get("expires_ts") or 0)
+    min_cut = SWAP_V2_CUTOFF_S.get(w_chain, 900) if swap_ver == 2 else 300
+    if exp_ts and exp_ts <= now_s + min_cut:
+        raise RuntimeError(f"OFFER_EXPIRING: Offer {short_id(oid)} expires within cutoff ({min_cut}s).")
+
+    # Check live reservations (v2 uses /api/swap-v2-intents; v1 uses /api/swap-intents)
+    if swap_ver == 2:
+        c_v2, v2_rows, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swap-v2-intents/{oid}", timeout=8.0)
+        if c_v2 == 200 and isinstance(v2_rows, list):
+            for row in v2_rows:
+                if isinstance(row, dict) and str(row.get("state") or "").lower() in ("reserved", "broadcast", "landed"):
+                    raise RuntimeError(f"OFFER_SPOKEN_FOR: Swap v2 offer {short_id(oid)} is already reserved ({row.get('state')}).")
+    else:
+        takes_meta = sw.get("takes") if isinstance(sw.get("takes"), dict) else {}
+        if not takes_meta or int(takes_meta.get("pending") or 0) > 0:
+            c_in, intents, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swap-intents/{oid}", timeout=8.0)
+            if c_in == 200 and isinstance(intents, list):
+                for row in intents:
+                    if not isinstance(row, dict) or row.get("voided") or row.get("voided_at"):
+                        continue
+                    if row.get("broadcast") is True or row.get("receipt_ready") is True:
+                        raise RuntimeError(f"OFFER_SPOKEN_FOR: Offer {short_id(oid)} is already held by another taker.")
 
     fee = sw.get("fee") if isinstance(sw.get("fee"), dict) else {}
     poa_locked_raw = _exact_decimal_str(sw.get("poa_locked") or sw.get("amount") or "0")
@@ -2768,6 +2862,8 @@ def _inspect_live_offer_for_take(
         "want_amount": w_amt,
         "want_to": w_to,
         "expires_ts": exp_ts,
+        "swap_version": swap_ver,
+        "release": release_mode,
     }
 
 
@@ -2878,6 +2974,67 @@ def poll_sc_take_receipt(rec: Dict[str, Any], *, min_interval_s: int = 10) -> Di
     return {"status": "awaiting_receipt", "http_status": code, "take": rec}
 
 
+def poll_sc_take_v2(rec: Dict[str, Any], *, min_interval_s: int = 15) -> Dict[str, Any]:
+    """
+    Poll `GET https://minepoa.com/api/swap-v2-intents/<offer_id>` for a Swap v2 self-custody take.
+    Swap v2 requires NO seller receipt — node broadcasts payment & writes the attested `swap-fill` v2.
+    States: `v2_reserved` -> `v2_broadcast` -> `v2_landed` -> `fill_submitted` (or `voided` on `dead`).
+    """
+    now_s = int(time.time())
+    last_ts = int(rec.get("last_receipt_poll_ts") or 0)
+    if min_interval_s > 0 and now_s - last_ts < min_interval_s:
+        return {"status": "throttled", "wait_s": min_interval_s - (now_s - last_ts), "take": rec}
+    oid = str(rec.get("offer_id") or "").lower()
+    ref = str(rec.get("ref") or "")
+    rec["last_receipt_poll_ts"] = now_s
+    rec["updated_at"] = now_s
+
+    code, rows, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/swap-v2-intents/{oid}", timeout=10.0)
+    if code != 200 or not isinstance(rows, list):
+        save_sc_take(rec)
+        return {"status": str(rec.get("stage") or "v2_reserved"), "http_status": code, "take": rec}
+
+    row = next((r for r in rows if isinstance(r, dict) and str(r.get("ref") or "") == ref), None)
+    if row is None:
+        save_sc_take(rec)
+        return {"status": str(rec.get("stage") or "v2_reserved"), "take": rec}
+
+    st_raw = str(row.get("state") or "").lower()
+    fill_err = str(row.get("fill_error") or "")
+    fill_err_kind = str(row.get("fill_error_kind") or "").lower()
+    if fill_err:
+        rec["fill_error"] = redact_secrets(fill_err[:240])
+        rec["fill_error_kind"] = fill_err_kind
+    if row.get("why"):
+        rec["why"] = redact_secrets(str(row["why"])[:200])
+
+    if row.get("fill"):
+        rec["fill_txid"] = str(row["fill"])
+        rec["stage"] = "fill_submitted"
+        rec["broadcast"] = True
+        save_sc_take(rec)
+        return {"status": "fill_submitted", "fill_txid": rec["fill_txid"], "take": rec}
+
+    if st_raw == "dead":
+        rec["stage"] = "voided"
+        rec["voided_at"] = now_s
+        save_sc_take(rec)
+        return {"status": "voided", "why": rec.get("why") or "payment never landed", "take": rec}
+
+    if fill_err_kind == "permanent":
+        rec["stage"] = "v2_landed" if st_raw == "landed" else str(rec.get("stage") or "v2_reserved")
+        rec["broadcast"] = st_raw in ("broadcast", "landed")
+        save_sc_take(rec)
+        return {"status": "v2_resign_needed", "error": rec.get("fill_error") or "permanent fill error", "take": rec}
+
+    stage_map = {"reserved": "v2_reserved", "broadcast": "v2_broadcast", "landed": "v2_landed"}
+    new_stage = stage_map.get(st_raw, str(rec.get("stage") or "v2_reserved"))
+    rec["stage"] = new_stage
+    rec["broadcast"] = st_raw in ("broadcast", "landed")
+    save_sc_take(rec)
+    return {"status": new_stage, "take": rec}
+
+
 def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     """
     Self-custody receipt-before-broadcast POA buy (`POST /api/swap-intent` via signed `coord-req`).
@@ -2914,7 +3071,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     excl_makers_raw = str(getattr(args, "exclude_maker", None) or "")
     excl_makers = {x.strip().lower() for x in excl_makers_raw.split(",") if x.strip()}
 
-    ok_pre, pre_msg, _ = preflight_write_safety(require_swaps_live=True)
+    ok_pre, pre_msg, _ = preflight_write_safety(require_swaps_live=True, allow_v2=True)
     if not ok_pre:
         if ":" in pre_msg:
             pre_code, pre_detail = pre_msg.split(":", 1)
@@ -2924,6 +3081,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             pre_code, pre_detail = "PREFLIGHT_BLOCKED", pre_msg
         print(json.dumps({"ok": False, "code": pre_code, "error": pre_detail}, indent=2))
         return 2
+    v2_only = pre_msg == "OK_V2"
 
     inspect_ctx: Dict[str, Any] = {}
     cached_by_id: Dict[str, Dict[str, Any]] = {}
@@ -2956,6 +3114,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 prefer_fast_makers=prefer_fast,
                 include_voided_makers=include_voided,
                 skip_afk_makers=False,
+                require_v2=v2_only,
                 live_swaps_map=shared_swaps_map,
             )
             overall_floor = min((float(r["px"]) for r in all_book if float(r.get("px") or 0) > 0), default=None)
@@ -3045,11 +3204,15 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 prefer_fast_makers=prefer_fast,
                 include_voided_makers=include_voided,
                 skip_afk_makers=False,
+                require_v2=v2_only,
                 live_swaps_map=shared_swaps_map,
             )
         req_offers = [str(r["offer_id"]) for r in detailed]
         picked_meta = {str(r["offer_id"]): r for r in detailed}
         if not req_offers:
+            if v2_only:
+                print(json.dumps({"ok": False, "code": "NO_V2_OFFERS", "error": f"No open Swap v2 asks on {pair} right now (Swap v1 is paused, 0 funds spent). Post a Buy Intent (RFQ) or check back once sellers list v2 offers."}, indent=2))
+                return 2
             print(json.dumps({"ok": False, "code": "NO_OPEN_OFFERS", "error": f"No uncontested verified asks found on {pair}" + (f" <= {max_px}/1M POA." if max_px is not None else ".")}, indent=2))
             return 2
     else:
@@ -3078,13 +3241,22 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     finally:
         _INSPECT_TLS.ctx = prev_ctx
     shared_swaps_map = inspect_ctx.get("swaps_map") or {}
+    if v2_only and any(int(o.get("swap_version") or 1) != 2 for o in offers_info):
+        print(json.dumps({"ok": False, "code": "SWAPS_UPGRADING_V2", "error": "Selected offer is Swap v1, which is paused right now (0 funds spent). Pick a Swap v2 offer or post a Buy Intent (RFQ)."}, indent=2))
+        return 2
+    all_v2 = bool(offers_info) and all(int(o.get("swap_version") or 1) == 2 for o in offers_info)
+    if all_v2:
+        for o in offers_info:
+            if o["want_asset"].upper() not in ("SOL", "ETH"):
+                print(json.dumps({"ok": False, "code": "V2_WANT_NOT_NATIVE", "error": f"Swap v2 only supports native SOL/ETH (got {o['want_asset']})."}, indent=2))
+                return 2
     chains_seen = {o["want_chain"] for o in offers_info}
     if len(chains_seen) != 1:
         raise ValueError("All offers in a single sc-swap-take must use the same payment chain.")
     pay_chain = next(iter(chains_seen))
     crypto_kind = "solana" if pay_chain == "solana" else "evm"
     c_alias, c_doc = load_crypto_wallet(getattr(args, "from_crypto", None), chain=crypto_kind)
-    allow_recent_bh = bool(getattr(args, "allow_recent_blockhash", False))
+    allow_recent_bh = bool(getattr(args, "allow_recent_blockhash", False)) or all_v2
 
     # Balance & durable nonce preflight
     total_want_dec = sum(Decimal(o["want_amount"]) for o in offers_info)
@@ -3200,6 +3372,8 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 "want_amount",
                 "want_to",
                 "expires_ts",
+                "swap_version",
+                "release",
             )
             if k in o
         }
@@ -3317,17 +3491,28 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             exp_hm = format_clock_hm(int(tok["expires_at"]))
             med_rcpt = format_countdown(tm.get("take_to_receipt_med_s"))
             p90_rcpt = format_countdown(tm.get("take_to_receipt_p90_s"))
+            title_mode = "Swap v2 · Attested Release" if all_v2 else "Safe Receipt-First"
+            timing_line = (
+                f"• Timing: Approval expires in {format_countdown(exp_rem_s)} (~{exp_hm}) · node broadcasts immediately & fills on finality (no seller receipt wait!)\n"
+                if all_v2
+                else f"• Timing: Approval expires in {format_countdown(exp_rem_s)} (~{exp_hm}) · typical seller sign ~{med_rcpt} (p90 {p90_rcpt})\n"
+            )
+            safety_line = (
+                f"• Safety: Signs exact {offers_info[0]['want_asset']} transfer offline; node broadcasts once & releases escrow after attestations.\n\n"
+                if all_v2
+                else f"• Safety: Signs offline & holds payment — 0 {offers_info[0]['want_asset']} sent until seller signs release receipt.\n\n"
+            )
             tg_res = send_preset(
                 preset_name,
                 text=(
-                    f"⚡ Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA (Safe Receipt-First)\n"
+                    f"⚡ Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA ({title_mode})\n"
                     f"{wave_line}"
                     f"• Receive into: {alias}\n"
                     f"• Pay: {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} from {c_doc.get('label') or c_alias} ({bal_human})\n"
                     f"• Offers ({len(display_items)}):\n{o_lines}\n"
                     f"{rfq_hint}"
-                    f"• Timing: Approval expires in {format_countdown(exp_rem_s)} (~{exp_hm}) · typical seller sign ~{med_rcpt} (p90 {p90_rcpt})\n"
-                    f"• Safety: Signs offline & holds payment — 0 {offers_info[0]['want_asset']} sent until seller signs release receipt.\n\n"
+                    f"{timing_line}"
+                    f"{safety_line}"
                     f"Tap ✅ Approve Swap:"
                 ),
                 extra_inline_rows=extra_rows,
@@ -3373,8 +3558,26 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             break
         return c_last, resp_last, used
 
+    def _post_swap_v2_intent_with_retries(signed_fill_v2: Dict[str, Any], *, max_attempts: int = 3) -> Tuple[int, Any, int]:
+        c_last, resp_last, used = 0, {}, 0
+        for att in range(max(1, int(max_attempts))):
+            used = att + 1
+            c_last, resp_last, _ = http_request_json("POST", f"{MINEPOA_BASE}/api/swap-v2-intent", body={"fill": signed_fill_v2}, timeout=16.0)
+            if c_last in (200, 201) and isinstance(resp_last, dict) and resp_last.get("ok"):
+                return c_last, resp_last, used
+            if c_last in (0, 429, 502, 503, 504) and att < max_attempts - 1:
+                time.sleep(1.5 * (att + 1))
+                continue
+            break
+        return c_last, resp_last, used
+
+    poa_nonce_base: Optional[int] = None
+    poa_ts_base: Optional[int] = None
+    poa_parents_base: Optional[List[str]] = None
+
     for i, o in enumerate(offers_info):
         oid = o["offer_id"]
+        is_v2_offer = int(o.get("swap_version") or 1) == 2
         # Best-effort first-taker reserve on poaswap.io
         try:
             rest_post("/reserve", {"offer": oid, "agent": wallet["address"]})
@@ -3388,7 +3591,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 o["want_to"],
                 lamports,
                 slot=int(slot_assignments[i] or 0),
-                allow_recent_blockhash=allow_recent_bh,
+                allow_recent_blockhash=(allow_recent_bh or is_v2_offer),
             )
             if ref_sig in voided_refs:
                 # Prior hold on this same slot/recipient/amount was voided; add zero-fee ComputeBudget salt for fresh ref!
@@ -3398,10 +3601,11 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                     o["want_to"],
                     lamports,
                     slot=int(slot_assignments[i] or 0),
-                    allow_recent_blockhash=allow_recent_bh,
+                    allow_recent_blockhash=(allow_recent_bh or is_v2_offer),
                     compute_unit_limit=salt_cu,
                 )
             signed_tx_str = base64.b64encode(raw_tx).decode("ascii")
+            raw_b64_v2 = signed_tx_str
         else:
             wei = decimal_to_atomic(o["want_amount"], 18)
             nonce_hex = evm_rpc(pay_chain, "eth_getTransactionCount", [c_doc["address"], "pending"])
@@ -3419,8 +3623,114 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 value_wei=wei,
             )
             signed_tx_str = raw_hex
+            raw_hex_clean = raw_hex[2:] if raw_hex.startswith("0x") else raw_hex
+            raw_b64_v2 = base64.b64encode(bytes.fromhex(raw_hex_clean)).decode("ascii")
             ref_sig = tx_hash
             nmeta = {"durable_nonce": False, "slot": None, "nonce_account": None}
+
+        if is_v2_offer:
+            if poa_nonce_base is None:
+                poa_nonce_base, poa_ts_base, poa_parents_base = resolve_tx_params(wallet["address"])
+            signed_fill_v2, fill_txid_local = sign_swap_fill_v2_tx(
+                wallet["privkey"],
+                offer_id=oid,
+                chain=pay_chain,
+                ref=ref_sig,
+                raw_b64=raw_b64_v2,
+                nonce=int(poa_nonce_base) + i,
+                ts=int(time.time()),
+                parents=list(poa_parents_base or []),
+                chain_id=cid,
+            )
+            c_reg, reg_resp, reg_attempts = _post_swap_v2_intent_with_retries(signed_fill_v2, max_attempts=3)
+            # One clean bad_nonce heal if server tells us next_nonce
+            if c_reg in (400, 409) and isinstance(reg_resp, dict) and str(reg_resp.get("code") or "") == "bad_nonce" and reg_resp.get("next_nonce"):
+                poa_nonce_base = int(reg_resp["next_nonce"]) - i
+                signed_fill_v2, fill_txid_local = sign_swap_fill_v2_tx(
+                    wallet["privkey"],
+                    offer_id=oid,
+                    chain=pay_chain,
+                    ref=ref_sig,
+                    raw_b64=raw_b64_v2,
+                    nonce=int(reg_resp["next_nonce"]),
+                    ts=int(time.time()),
+                    parents=list(poa_parents_base or []),
+                    chain_id=cid,
+                )
+                c_reg, reg_resp, extra_att = _post_swap_v2_intent_with_retries(signed_fill_v2, max_attempts=2)
+                reg_attempts += extra_att
+            if c_reg not in (200, 201) or not isinstance(reg_resp, dict) or not reg_resp.get("ok"):
+                err_msg = (
+                    str(reg_resp.get("error") or reg_resp.get("code") or reg_resp)
+                    if isinstance(reg_resp, dict)
+                    else str(reg_resp)
+                )
+                results.append(
+                    {
+                        "offer_id": oid,
+                        "ok": False,
+                        "swap_version": 2,
+                        "http_status": c_reg,
+                        "attempts": reg_attempts,
+                        "error": redact_secrets(err_msg[:220]),
+                    }
+                )
+                continue
+            ref_final = str(reg_resp.get("ref") or ref_sig)
+            now_s = int(time.time())
+            rec_v2: Dict[str, Any] = {
+                "offer_id": oid,
+                "swap_version": 2,
+                "release": "attested",
+                "maker": o["maker"],
+                "taker_wallet": alias,
+                "taker_address": wallet["address"],
+                "crypto_wallet": c_alias,
+                "crypto_address": c_doc["address"],
+                "chain": pay_chain,
+                "asset": o["want_asset"],
+                "poa_amount": o["poa_locked"],
+                "taker_receives_poa": o["taker_receives_poa"],
+                "want_amount": o["want_amount"],
+                "want_to": o["want_to"],
+                "expires_ts": o["expires_ts"],
+                "chain_id": cid,
+                "ref": ref_final,
+                "fill_txid": str(reg_resp.get("fill_txid") or fill_txid_local),
+                "ttl_s": int(reg_resp.get("ttl_s") or SWAP_V2_CUTOFF_S.get(pay_chain, 900)),
+                "nonce_slot": nmeta.get("slot"),
+                "nonce_account": nmeta.get("nonce_account"),
+                "durable_nonce": bool(nmeta.get("durable_nonce")),
+                "stage": "v2_reserved",
+                "broadcast": False,
+                "created_at": now_s,
+                "updated_at": now_s,
+                "last_receipt_poll_ts": 0,
+            }
+            save_sc_take(rec_v2)
+            enqueue_swap_watch(
+                offer_id=oid,
+                role="sc_taker",
+                account_alias=alias,
+                pair=f"{o['want_asset']}-{pay_chain}",
+                poa_amount=o["taker_receives_poa"],
+                want_summary=f"{o['want_amount']} {o['want_asset']}",
+                ref=ref_final,
+                last_stage="v2_reserved",
+            )
+            results.append(
+                {
+                    "offer_id": oid,
+                    "ok": True,
+                    "swap_version": 2,
+                    "ref": ref_final,
+                    "fill_txid": rec_v2["fill_txid"],
+                    "stage": rec_v2["stage"],
+                    "ttl_s": rec_v2["ttl_s"],
+                    "attempts": reg_attempts,
+                }
+            )
+            continue
 
         c_reg, reg_resp, reg_attempts = _post_swap_intent_with_retries(oid, signed_tx_str, max_attempts=3)
         # Auto-heal if minepoa reports this exact payment ref was previously voided or taken (Solana durable nonce)
@@ -4111,6 +4421,7 @@ def cmd_confirm_pending(args: argparse.Namespace) -> int:
                 to=doc.get("to"),
                 ttl=int(doc.get("ttl") or 86400),
                 memo=str(doc.get("memo") or ""),
+                version=str(doc.get("version") or "auto"),
                 nonce=None,
                 dry_run=False,
                 confirm=doc["confirm_token"],
@@ -4536,6 +4847,7 @@ def main() -> int:
     p_oc.add_argument("--to", default=None)
     p_oc.add_argument("--ttl", type=int, default=3600)
     p_oc.add_argument("--memo", default="")
+    p_oc.add_argument("--version", choices=["auto", "1", "2"], default="auto", help="Swap offer version (auto prefers v2 attested for SOL/ETH)")
     p_oc.add_argument("--idem", default=None)
     p_oc.add_argument("--dry-run", action="store_true")
     p_oc.add_argument("--confirm", default=None)
@@ -4575,6 +4887,7 @@ def main() -> int:
     p_sco.add_argument("--to", default=None)
     p_sco.add_argument("--ttl", type=int, default=3600)
     p_sco.add_argument("--memo", default="")
+    p_sco.add_argument("--version", choices=["auto", "1", "2"], default="auto", help="Swap offer version (auto uses v2 attested for native SOL/ETH)")
     p_sco.add_argument("--nonce", type=int, default=None, help="Optional explicit sender nonce override")
     p_sco.add_argument("--dry-run", action="store_true")
     p_sco.add_argument("--confirm", default=None)

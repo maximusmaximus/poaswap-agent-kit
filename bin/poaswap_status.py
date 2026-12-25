@@ -379,8 +379,8 @@ def collect_live_state(
             created_at = int(t.get("created_at") or now_s)
             updated_at = int(t.get("updated_at") or created_at)
             age_s = max(0, now_s - created_at)
-            if st in ("awaiting_receipt", "receipt_ready", "broadcast_sent"):
-                hold_s = int(t.get("hold_s") or DEFAULT_HOLD_S)
+            if st in ("awaiting_receipt", "receipt_ready", "broadcast_sent", "v2_reserved", "v2_broadcast", "v2_landed"):
+                hold_s = int(t.get("ttl_s") or t.get("hold_s") or DEFAULT_HOLD_S)
                 hold_until = int(t.get("hold_until") or (created_at + hold_s))
                 hold_left_s = max(0, hold_until - now_s)
                 last_poll = int(t.get("last_receipt_poll_ts") or 0)
@@ -390,6 +390,7 @@ def collect_live_state(
                 takes_active.append({
                     "offer_id": str(t["offer_id"]),
                     "stage": st,
+                    "swap_version": int(t.get("swap_version") or (2 if st.startswith("v2_") else 1)),
                     "poa_amount": t.get("taker_receives_poa") or t.get("poa_amount"),
                     "want_amount": t.get("want_amount"),
                     "asset": t.get("asset") or "SOL",
@@ -483,8 +484,10 @@ def collect_live_state(
     # Deploy & upstream sync status
     deploy_doc = _read_json_safe(sd / "last_deploy.json") or {}
     sync_doc = _read_json_safe(sd / "upstream" / "sync_state.json") or {}
-    last_sync_ts = int(sync_doc.get("last_checked_at") or sync_doc.get("synced_at_ts") or 0)
+    last_sync_ts = int(sync_doc.get("synced_at") or sync_doc.get("last_checked_at") or sync_doc.get("synced_at_ts") or 0)
     next_sync_in_s = max(0, UPSTREAM_SYNC_INTERVAL_S - (now_s - last_sync_ts)) if last_sync_ts else None
+    raw_mcp = sync_doc.get("mcp_tools")
+    mcp_count = len(raw_mcp) if isinstance(raw_mcp, list) else (int(raw_mcp) if isinstance(raw_mcp, (int, float)) else None)
 
     return {
         "ts": now_s,
@@ -500,14 +503,20 @@ def collect_live_state(
         "timings": timings,
         "poaswap": poaswap,
         "deploy": {
-            "commit": str(deploy_doc.get("commit") or deploy_doc.get("after_sha") or "")[:7],
-            "ok": deploy_doc.get("ok"),
-            "ts": deploy_doc.get("ts") or deploy_doc.get("deployed_at"),
+            "commit": str(
+                deploy_doc.get("short_sha")
+                or deploy_doc.get("sha")
+                or deploy_doc.get("commit")
+                or deploy_doc.get("after_sha")
+                or ""
+            )[:7],
+            "ok": deploy_doc.get("verified") if deploy_doc.get("verified") is not None else deploy_doc.get("ok"),
+            "ts": deploy_doc.get("deployed_at") or deploy_doc.get("ts"),
         },
         "upstream_sync": {
             "api_version": str(sync_doc.get("api_version") or poaswap.get("api_version") or ""),
-            "routes": sync_doc.get("routes"),
-            "mcp_tools": sync_doc.get("mcp_tools"),
+            "routes": sync_doc.get("route_count") if sync_doc.get("route_count") is not None else sync_doc.get("routes"),
+            "mcp_tools": mcp_count,
             "next_sync_in_s": next_sync_in_s,
         },
     }
@@ -518,7 +527,7 @@ def classify_action_state(live: Dict[str, Any]) -> Dict[str, Any]:
     takes_active = live.get("takes_active") or []
     ready_takes = [t for t in takes_active if t.get("stage") == "receipt_ready"]
     awaiting_takes = [t for t in takes_active if t.get("stage") == "awaiting_receipt"]
-    sent_takes = [t for t in takes_active if t.get("stage") == "broadcast_sent"]
+    sent_takes = [t for t in takes_active if t.get("stage") in ("broadcast_sent", "v2_reserved", "v2_broadcast", "v2_landed")]
     pending_active = live.get("pending_active") or []
     q = live.get("buy_queue") or {}
     pw = live.get("poaswap") or {}
@@ -623,13 +632,13 @@ def render_state_buttons(
         ]
     elif key in ("swaps-upgrading-v2",):
         msg = text or (
-            "🚧 POASwap Swap v1 is paused while Swap v2 is live (`v2_write_ok`).\n"
-            "• Existing v1 dry-run/take signing is safely blocked (0 funds spent).\n"
-            "• Choose what you want to do next:"
+            "🟢 Swap v2 Ready (Swap v1 paused on poaswap.io).\n"
+            "• New buys/sells automatically use Swap v2 (`v: 2`, attested release — no seller receipt wait).\n"
+            "• Choose your next action:"
         )
         rows = [
-            [{"text": "🔄 Refresh Status", "callback_data": "psw:refresh_all"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
-            [{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "🧭 Other Actions", "callback_data": "psw:direction_menu"}],
+            [{"text": "⚡ Buy Best 2 POA (v2)", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Refresh Status", "callback_data": "psw:refresh_all"}],
+            [{"text": "📊 Book & Price", "callback_data": "psw:book"}, {"text": "🧭 Other Actions", "callback_data": "psw:direction_menu"}],
         ]
     elif key in ("blocked-upstream", "swaps-paused"):
         msg = text or "⚠️ Upstream service is temporarily paused or busy (0 funds spent). Choose how to proceed:"
@@ -689,7 +698,7 @@ def render_live_status_board(live: Dict[str, Any]) -> Tuple[str, List[List[Dict[
         "awaiting_receipt": "⏳ Active POA Buy — Waiting on Seller",
         "in_flight_tx_or_job": "📡 In-Flight Tx / Job — Settling",
         "stale_wave_approval": "⚠️ Wave Approval Expired — Choose Next Step",
-        "swaps_upgrading_v2": "🚧 Swap v1 Paused · Swap v2 Live",
+        "swaps_upgrading_v2": "🟢 Swap v2 Live · Swap v1 Paused",
         "swaps_paused": "⏸️ POASwap Temporarily Paused",
         "queue_watching": "🔁 Wave Queue Active — Watching Book",
         "idle": "✅ POASWAP-AGENT — Live Status (All Clear)",
@@ -718,6 +727,20 @@ def render_live_status_board(live: Dict[str, Any]) -> Tuple[str, List[List[Dict[
                 lines.append(
                     f"• ⚡ {oid}: {poa_s} POA ({pay_s}) — Receipt verified! "
                     f"{format_countdown(t.get('hold_left_s'))} left to finish"
+                )
+            elif t["stage"] == "v2_reserved":
+                lines.append(
+                    f"• ⏳ {oid}: {poa_s} POA ({pay_s}) — v2 reserved · node broadcasting payment "
+                    f"({format_countdown(t.get('hold_left_s'))} window)"
+                )
+            elif t["stage"] == "v2_broadcast":
+                lines.append(
+                    f"• 📡 {oid}: {poa_s} POA ({pay_s}) — v2 payment broadcast {format_countdown(t.get('elapsed_s'))} ago "
+                    f"(finality ~1–2m)"
+                )
+            elif t["stage"] == "v2_landed":
+                lines.append(
+                    f"• ⏳ {oid}: {poa_s} POA ({pay_s}) — v2 payment landed · node writing attested fill"
                 )
             elif t["stage"] == "broadcast_sent":
                 eta_s = format_countdown(t.get("typical_eta_s"))

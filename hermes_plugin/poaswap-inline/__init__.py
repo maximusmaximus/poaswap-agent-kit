@@ -585,7 +585,11 @@ def _execute_psw_action(
             reg = int(parsed.get("registered") or 0)
             tot = int(parsed.get("total") or reg or 1)
             rdy = int(parsed.get("receipt_ready_now") or 0)
-            if rdy > 0:
+            rows_res = parsed.get("results") or []
+            v2_cnt = sum(1 for r in rows_res if isinstance(r, dict) and r.get("ok") and int(r.get("swap_version") or 1) == 2)
+            if v2_cnt == reg and reg > 0:
+                done_txt = f"✅ Approved ({ts}) — Submitted {reg}/{tot} Swap v2 buy(s)!\n• Next: Node broadcasts payment & writes attested fill automatically (no seller receipt needed)."
+            elif rdy > 0:
                 done_txt = f"✅ Approved ({ts}) — Registered {reg}/{tot} POA buy(s); {rdy} seller receipt(s) already verified!\n• Next: Tap ✅ Complete Swap Take on the message below."
             else:
                 done_txt = f"✅ Approved ({ts}) — Registered {reg}/{tot} POA buy(s) (0 SOL sent yet).\n• Next: Watch the Live Progress Card below (auto-checks every ~1m). No tap needed right now."
@@ -630,7 +634,12 @@ def _execute_psw_action(
         newly_ready = []
         polled = False
         for t in takes:
-            if t.get("stage") == "awaiting_receipt":
+            st_t = str(t.get("stage") or "")
+            if st_t in ("v2_reserved", "v2_broadcast", "v2_landed"):
+                pr = poaswap_exec.poll_sc_take_v2(t, min_interval_s=10)
+                if pr.get("status") != "throttled":
+                    polled = True
+            elif st_t == "awaiting_receipt":
                 pr = poaswap_exec.poll_sc_take_receipt(t, min_interval_s=10)
                 if pr.get("status") != "throttled":
                     polled = True
@@ -833,7 +842,10 @@ def _execute_psw_action(
         takes = poaswap_exec.list_sc_takes()
         newly_ready = []
         for t in takes:
-            if t.get("stage") == "awaiting_receipt":
+            st_t = str(t.get("stage") or "")
+            if st_t in ("v2_reserved", "v2_broadcast", "v2_landed"):
+                poaswap_exec.poll_sc_take_v2(t, min_interval_s=10)
+            elif st_t == "awaiting_receipt":
                 pr = poaswap_exec.poll_sc_take_receipt(t, min_interval_s=10)
                 if pr.get("status") == "receipt_ready":
                     newly_ready.append(t)
@@ -859,10 +871,6 @@ def _execute_psw_action(
 
         poaswap_status.heal_stale_approvals_and_queue()
         live_pre = poaswap_status.collect_live_state(include_network=True)
-        cls_pre = poaswap_status.classify_action_state(live_pre)
-        if cls_pre["swaps_upgrading_v2"]:
-            msg_v2, rows_v2 = poaswap_status.render_state_buttons("swaps-upgrading-v2", live=live_pre)
-            return {"ok": False, "mode": "reply", "toast": "Swap v1 paused — Swap v2 live", "text": msg_v2, "inline_rows": rows_v2}
         q_now = poaswap_exec.load_buy_queue()
         if not q_now or not q_now.get("active"):
             msg_i, rows_i = poaswap_status.render_state_buttons("idle", text="ℹ️ No active Wave Queue right now — start one or buy 2 POA below (0 funds spent):", live=live_pre)

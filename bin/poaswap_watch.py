@@ -357,6 +357,7 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
         load_buy_queue,
         maybe_prompt_next_buy_wave,
         poll_sc_take_receipt,
+        poll_sc_take_v2,
         save_buy_queue,
         save_sc_take,
         upsert_sc_takes_progress_card,
@@ -418,6 +419,45 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
             for k in list(swaps.keys()):
                 if oid and oid in k.lower() and str((swaps.get(k) or {}).get("role") or "") == "sc_taker":
                     del swaps[k]
+            continue
+        if st in ("v2_reserved", "v2_broadcast", "v2_landed"):
+            pr2 = poll_sc_take_v2(t, min_interval_s=15)
+            st2 = pr2.get("status")
+            if st2 == "throttled":
+                continue
+            checked += 1
+            if st2 == "fill_submitted" and not t.get("v2_filled_notified"):
+                t["v2_filled_notified"] = True
+                save_sc_take(t)
+                send_preset(
+                    "live-status",
+                    text=(
+                        f"✅ Swap v2 Fill Submitted ({short_id(oid, 6, 4)})\n"
+                        f"• {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — attested release in progress!\n"
+                        f"• Escrow releases automatically once network attesters finalize."
+                    ),
+                )
+            elif st2 == "voided" and not t.get("voided_notified"):
+                t["voided_notified"] = True
+                save_sc_take(t)
+                voided += 1
+                send_preset(
+                    "retry-safe",
+                    text=(
+                        f"🚫 Swap v2 Take Ended ({short_id(oid, 6, 4)}) — 0 {t.get('asset', 'SOL')} spent.\n"
+                        f"• Payment never landed ({t.get('why') or 'expired'}); offer released."
+                    ),
+                )
+            elif st2 == "v2_resign_needed" and not t.get("v2_resign_notified"):
+                t["v2_resign_notified"] = True
+                save_sc_take(t)
+                send_preset(
+                    "needs-direction",
+                    text=(
+                        f"⚠️ Swap v2 Fill Needs Re-Sign ({short_id(oid, 6, 4)})\n"
+                        f"• {pr2.get('error') or 'Permanent fill error'} — payment tracked safely."
+                    ),
+                )
             continue
         if st != "awaiting_receipt":
             continue

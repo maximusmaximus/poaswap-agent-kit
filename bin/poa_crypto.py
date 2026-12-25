@@ -33,6 +33,8 @@ B58_INDEX = {ch: idx for idx, ch in enumerate(B58_ALPHABET)}
 CHAIN_ID = "poa-mainnet-1"
 PROOF_DOMAIN = "poa-agent.ownership-proof.v1"
 SWAP_CHAINS = frozenset({"solana", "ethereum", "base"})
+SWAP_V2_NATIVE_ASSETS = {"solana": "SOL", "ethereum": "ETH", "base": "ETH"}
+SWAP_V2_MIN_WANT = {"solana": "0.001", "ethereum": "0.0001", "base": "0.00001"}
 MAX_AMOUNT_MICROS = (1 << 127) - 1
 _CTRL_OR_SURROGATE_RE = re.compile(r"[\x00-\x1f\ud800-\udfff]")
 _MULTILINE_CTRL_OR_SURROGATE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\ud800-\udfff]")
@@ -331,13 +333,19 @@ def sign_swap_offer_tx(
     parents: List[str],
     memo: str = "",
     chain_id: str = CHAIN_ID,
+    swap_version: Optional[int] = None,
+    release: Optional[str] = None,
 ) -> Tuple[Dict[str, Any], str]:
     """
     Build and sign a self-custody on-ledger `swap-offer` tx matching minepoa.com/client/poa.mjs.
     Locks `amount_poa` in escrow demanding `want_amount` of `asset` on `chain` paid to `pay_to`.
+    Pass `swap_version=2` for Swap v2 (`"v": 2, "release": "attested"`, native SOL/ETH only).
     """
+    from decimal import Decimal
+
     wallet = wallet_from_privkey_b58(privkey_b58)
-    amt_norm = format_micros_to_poa(parse_poa_to_micros(amount_poa, allow_zero=False))
+    amt_micros = parse_poa_to_micros(amount_poa, allow_zero=False)
+    amt_norm = format_micros_to_poa(amt_micros)
     ch = str(chain or "").strip().lower()
     if ch not in SWAP_CHAINS:
         raise CryptoError("BAD_CHAIN", f"Swap chain must be one of {sorted(SWAP_CHAINS)}")
@@ -345,8 +353,22 @@ def sign_swap_offer_tx(
     if not ast or len(ast) > 40 or _CTRL_OR_SURROGATE_RE.search(ast):
         raise CryptoError("BAD_ASSET", f"Invalid swap asset: {asset!r}")
     w_amt = str(want_amount or "").strip()
-    if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", w_amt) or float(w_amt) <= 0:
+    if not re.match(r"^[0-9]+(?:\.[0-9]+)?$", w_amt) or Decimal(w_amt) <= 0:
         raise CryptoError("BAD_WANT_AMOUNT", f"Invalid want amount: {want_amount!r}")
+    if swap_version is not None:
+        if int(swap_version) != 2:
+            raise CryptoError("V2_UNKNOWN_VERSION", f"Unsupported swap offer version: {swap_version}")
+        if amt_micros < 1_000_000:
+            raise CryptoError("V2_GIVE_BELOW_MIN", "Swap v2 requires locking at least 1 POA.")
+        native_ast = SWAP_V2_NATIVE_ASSETS[ch]
+        if ast.upper() != native_ast:
+            raise CryptoError("V2_WANT_NOT_NATIVE", f"Swap v2 on {ch} requires native {native_ast}, got {ast}.")
+        ast = native_ast
+        min_w = Decimal(SWAP_V2_MIN_WANT[ch])
+        if Decimal(w_amt) < min_w:
+            raise CryptoError("V2_WANT_BELOW_MIN", f"Swap v2 on {ch} requires want >= {SWAP_V2_MIN_WANT[ch]} {native_ast}.")
+    elif release is not None:
+        raise CryptoError("V2_RELEASE_WITHOUT_V", "Cannot set release mode without swap_version=2.")
     to_addr = str(pay_to or "").strip()
     if len(to_addr) < 20 or len(to_addr) > 128 or _CTRL_OR_SURROGATE_RE.search(to_addr):
         raise CryptoError("BAD_PAY_TO", "Invalid external receiving address")
@@ -355,7 +377,7 @@ def sign_swap_offer_tx(
     if len(memo) > 160 or _CTRL_OR_SURROGATE_RE.search(memo):
         raise CryptoError("BAD_MEMO", "Memo must be <= 160 printable chars")
     _validate_tx_envelope(nonce, ts, parents)
-    unsigned = {
+    unsigned: Dict[str, Any] = {
         "type": "swap-offer",
         "cid": chain_id,
         "from": wallet["address"],
@@ -372,6 +394,9 @@ def sign_swap_offer_tx(
         "parents": parents,
         "ts": ts,
     }
+    if swap_version == 2:
+        unsigned["v"] = 2
+        unsigned["release"] = "attested"
     return _sign_ledger_tx(privkey_b58, unsigned)
 
 
@@ -433,6 +458,51 @@ def sign_swap_fill_tx(
         "from": wallet["address"],
         "offer": oid,
         "proof": {"chain": ch, "ref": ref_s, "recv_sig": rsig_s},
+        "nonce": nonce,
+        "parents": parents,
+        "ts": ts,
+    }
+    return _sign_ledger_tx(privkey_b58, unsigned)
+
+
+def sign_swap_fill_v2_tx(
+    privkey_b58: str,
+    *,
+    offer_id: str,
+    chain: str,
+    ref: str,
+    raw_b64: str,
+    nonce: int,
+    ts: int,
+    parents: List[str],
+    chain_id: str = CHAIN_ID,
+) -> Tuple[Dict[str, Any], str]:
+    """
+    Build and sign a self-custody Swap v2 `swap-fill` tx (`v: 2`, attested release, no seller receipt).
+    `raw_b64` is the signed, NOT-broadcast external payment tx encoded in standard base64 (<= 8192 chars).
+    Sent to `POST https://minepoa.com/api/swap-v2-intent` as `{"fill": signed_fill}`.
+    """
+    wallet = wallet_from_privkey_b58(privkey_b58)
+    oid = str(offer_id or "").strip().lower()
+    if not re.match(r"^[0-9a-f]{64}$", oid):
+        raise CryptoError("BAD_OFFER_ID", "offer_id must be 64 lowercase hex chars")
+    ch = str(chain or "").strip().lower()
+    if ch not in SWAP_CHAINS:
+        raise CryptoError("BAD_CHAIN", f"Swap chain must be one of {sorted(SWAP_CHAINS)}")
+    ref_s = str(ref or "").strip()
+    raw_s = str(raw_b64 or "").strip()
+    if not ref_s or not raw_s:
+        raise CryptoError("BAD_PROOF", "swap-fill v2 requires non-empty proof.ref and proof.raw")
+    if len(raw_s) > 8192:
+        raise CryptoError("BAD_RAW_TX", "proof.raw base64 exceeds 8192 characters")
+    _validate_tx_envelope(nonce, ts, parents)
+    unsigned = {
+        "type": "swap-fill",
+        "cid": chain_id,
+        "from": wallet["address"],
+        "offer": oid,
+        "v": 2,
+        "proof": {"chain": ch, "ref": ref_s, "raw": raw_s},
         "nonce": nonce,
         "parents": parents,
         "ts": ts,

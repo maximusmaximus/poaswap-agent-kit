@@ -198,7 +198,7 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
             cls = poaswap_status.classify_action_state(live_v2)
             self.assertEqual(cls["primary"], "swaps_upgrading_v2")
             txt, _ = poaswap_status.render_live_status_board(live_v2)
-            self.assertIn("Swap v1 Paused", txt)
+            self.assertIn("Swap v2 Live", txt)
             self.assertIn("v2_write_ok", txt)
             self.assertIn("Epoch 246", txt)
 
@@ -249,9 +249,111 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
 
         with mock.patch.object(poaswap_exec, "rest_get", side_effect=_fake_rest_get):
             ok, msg, diag = poaswap_exec.preflight_write_safety(require_swaps_live=True)
+            ok_v2, msg_v2, diag_v2 = poaswap_exec.preflight_write_safety(require_swaps_live=True, allow_v2=True)
         self.assertFalse(ok)
         self.assertIn("SWAPS_UPGRADING_V2", msg)
         self.assertTrue(diag.get("v2_write_ok"))
+        self.assertTrue(ok_v2)
+        self.assertEqual(msg_v2, "OK_V2")
+        self.assertTrue(diag_v2.get("v2_write_ok"))
+
+    def test_swap_v2_signing_polling_and_footer_keys(self):
+        import base64
+        import poa_crypto
+
+        w = poa_crypto.generate_poa_wallet()
+        now_s = int(time.time())
+        parent = "a" * 64
+        tx_v2, _ = poa_crypto.sign_swap_offer_tx(
+            w["privkey"],
+            amount_poa="10",
+            chain="solana",
+            asset="SOL",
+            want_amount="0.005",
+            pay_to="65SWq5ufqfK4hz8oy3cqwZCF4nFPJZkL9hnPNqMQmg6D",
+            expires_ts=now_s + 7200,
+            nonce=1,
+            ts=now_s,
+            parents=[parent],
+            swap_version=2,
+            release="attested",
+        )
+        self.assertEqual(tx_v2["v"], 2)
+        self.assertEqual(tx_v2["release"], "attested")
+
+        with self.assertRaises(poa_crypto.CryptoError):
+            poa_crypto.sign_swap_offer_tx(
+                w["privkey"],
+                amount_poa="10",
+                chain="solana",
+                asset="USDC",
+                want_amount="1",
+                pay_to="65SWq5ufqfK4hz8oy3cqwZCF4nFPJZkL9hnPNqMQmg6D",
+                expires_ts=now_s + 7200,
+                nonce=1,
+                ts=now_s,
+                parents=[parent],
+                swap_version=2,
+                release="attested",
+            )
+
+        raw_b64 = base64.b64encode(b"fake-solana-signed-bytes").decode("ascii")
+        fill_v2, fill_id = poa_crypto.sign_swap_fill_v2_tx(
+            w["privkey"],
+            offer_id="b" * 64,
+            chain="solana",
+            ref="5abcRefSig",
+            raw_b64=raw_b64,
+            nonce=2,
+            ts=now_s,
+            parents=[parent],
+        )
+        self.assertEqual(fill_v2["v"], 2)
+        self.assertEqual(fill_v2["type"], "swap-fill")
+        self.assertEqual(fill_v2["proof"], {"chain": "solana", "ref": "5abcRefSig", "raw": raw_b64})
+        self.assertNotIn("recv_sig", fill_v2["proof"])
+        self.assertEqual(len(fill_id), 64)
+
+        # Verify footer picks up real last_deploy.json (short_sha) & sync_state.json (synced_at) keys
+        with tempfile.TemporaryDirectory() as td:
+            sd = Path(td)
+            (sd / "upstream").mkdir(parents=True, exist_ok=True)
+            (sd / "last_deploy.json").write_text(
+                json.dumps({"short_sha": "b4c167b", "verified": True, "deployed_at": now_s - 60}),
+                encoding="utf-8",
+            )
+            (sd / "upstream" / "sync_state.json").write_text(
+                json.dumps({"synced_at": now_s - 1200, "api_version": "1.1.25", "route_count": 99, "mcp_tools": ["a", "b"]}),
+                encoding="utf-8",
+            )
+            live = poaswap_status.collect_live_state(sd, include_network=False, now_ts=now_s)
+            self.assertEqual(live["deploy"]["commit"], "b4c167b")
+            self.assertEqual(live["upstream_sync"]["next_sync_in_s"], 2400)
+            self.assertEqual(live["upstream_sync"]["mcp_tools"], 2)
+            board_txt, _ = poaswap_status.render_live_status_board(live)
+            self.assertIn("Build b4c167b", board_txt)
+            self.assertIn("API v1.1.25", board_txt)
+            self.assertIn("sync in 40m", board_txt)
+
+        # Verify poll_sc_take_v2 advances reserved -> broadcast -> landed -> fill_submitted
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"POASWAP_HOME": td}):
+            rec = {
+                "offer_id": "c" * 64,
+                "swap_version": 2,
+                "ref": "ref123",
+                "stage": "v2_reserved",
+                "created_at": now_s - 30,
+                "last_receipt_poll_ts": 0,
+            }
+            with mock.patch.object(
+                poaswap_exec,
+                "http_request_json",
+                return_value=(200, [{"ref": "ref123", "state": "landed", "fill": "f" * 64}], {}),
+            ):
+                pr = poaswap_exec.poll_sc_take_v2(rec, min_interval_s=0)
+            self.assertEqual(pr["status"], "fill_submitted")
+            self.assertEqual(rec["stage"], "fill_submitted")
+            self.assertEqual(rec["fill_txid"], "f" * 64)
 
     def test_maybe_prompt_next_buy_wave_respects_anti_spam_guard(self):
         now_s = int(time.time())
