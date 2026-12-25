@@ -257,6 +257,7 @@ PYEOF
     "$PY_BIN" -m unittest discover -s "$REPO_DIR/tests" -v
     "$PY_BIN" "$REPO_DIR/tests/secret_scan.py" "$REPO_DIR"
     "$PY_BIN" "$REPO_DIR/bin/poaswap_cli.py" status --card >/dev/null
+    "$PY_BIN" "$REPO_DIR/bin/poaswap_status.py" board --card >/dev/null
     "$PY_BIN" "$REPO_DIR/bin/poaswap_wallet.py" list >/dev/null
     if [ "$CLI_ONLY" -eq 0 ]; then
       test -f "$PROFILE_DIR/SOUL.md"

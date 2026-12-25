@@ -7,7 +7,7 @@ description: "Automatically pull and apply live upstream poaswap.io OpenAPI, MCP
 
 `POASWAP-AGENT` stays continuously aligned with live `https://poaswap.io` at two levels:
 1. **GitHub Actions CD (`upstream-poaswap-sync.yml` every 6h):** runs `sync-repo` to update `upstream/manifest.json`, `skills/poaswap-trade/references/UPSTREAM_POASWAP_PROTOCOL.md`, `skills/poaswap-trade/SKILL.md`, and `SOUL.md`, gates through full `unittest` + `secret_scan.py`, and pushes cleanly to `main`.
-2. **Host-side timers (`poaswap-upstream-sync.timer` hourly + `poaswap-autoupdate.timer` every 30m):** pulls live specs into `{{STATE_DIR}}/upstream/` and `LIVE_UPSTREAM.md` (0 Venice tokens) and pulls verified repo updates with automatic rollback.
+2. **Host-side timers (`poaswap-upstream-sync.timer` hourly + `poaswap-autoupdate.timer` every 15m):** pulls live specs into `{{STATE_DIR}}/upstream/` and `LIVE_UPSTREAM.md` (0 Venice tokens) and pulls verified repo updates with syntax/test/secret gates, gateway restart on Python changes, `poa.mjs` cache refresh, automatic rollback, and `last_deploy.json` status tracking.
 
 ## Commands (Flat Literal Paths)
 

@@ -133,6 +133,22 @@ def preflight_write_safety(
             reason = (sw or {}).get("reason") or (sw or {}).get("message") or f"HTTP {c_sw}"
             if c_sw in (0, 429, 502, 503, 504):
                 return False, f"UPSTREAM_TIMEOUT: poaswap.io status check timed out ({reason})", diag
+            sw_code = str((sw or {}).get("code") or "").lower()
+            sw_state = str((sw or {}).get("state") or "").lower()
+            if sw_code == "v1_off" or sw_state == "upgrading":
+                c_hl, hl = rest_get("/health")
+                hl_sw = (hl or {}).get("swaps") if (c_hl == 200 and isinstance(hl, dict)) else {}
+                v2_ok = bool((sw or {}).get("v2_write_ok") or (hl_sw or {}).get("v2_write_ok"))
+                diag["v2_write_ok"] = v2_ok
+                diag["v2_take_ok"] = bool((sw or {}).get("v2_take_ok") or (hl_sw or {}).get("v2_take_ok"))
+                since_pt = str(((sw or {}).get("since") or {}).get("pt") or "")
+                since_s = f" since {since_pt}" if since_pt else ""
+                if v2_ok:
+                    return (
+                        False,
+                        f"SWAPS_UPGRADING_V2: Swap v1 is paused (v1_off{since_s}) while Swap v2 is live (v2_write_ok: true). 0 funds spent — migrate to Swap v2 before placing new swaps.",
+                        diag,
+                    )
             return False, f"SWAPS_UNAVAILABLE: {reason}", diag
 
     c_n, notices, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/notices", timeout=6.0)
@@ -750,6 +766,7 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
         ok_all = bool(ok_pre and dry_check["ok"])
         tok = mint_token(binding, summary=f"Self-custody sell {format_poa_human(amt_norm)} POA -> {want_amt} {asset}") if ok_all else None
         if tok:
+            now_s = int(time.time())
             _atomic_write_state(
                 get_state_dir() / "pending_sc_offer.json",
                 {
@@ -762,8 +779,10 @@ def cmd_sc_offer_create(args: argparse.Namespace) -> int:
                     "to": pay_to,
                     "ttl": ttl,
                     "memo": memo,
+                    "summary": f"Sell {format_poa_human(amt_norm)} POA -> {want_amt} {asset}",
                     "confirm_token": tok["confirm_token"],
                     "ready": 1,
+                    "created_at": now_s,
                     "expires_at": int(tok["expires_at"]),
                 },
             )
@@ -965,6 +984,7 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
         )
         tok = mint_token(binding, summary=f"Update verified chains map for {alias}") if dry_check["ok"] else None
         if tok:
+            now_s = int(time.time())
             _atomic_write_state(
                 get_state_dir() / "pending_sc_chains.json",
                 {
@@ -973,8 +993,10 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
                     "chains_json": json.dumps(chains),
                     "proofs_json": json.dumps(proofs_final) if proofs_final else None,
                     "allow_unverified": allow_unverified,
+                    "summary": f"Update verified chains map for {alias}",
                     "confirm_token": tok["confirm_token"],
                     "ready": 1,
+                    "created_at": now_s,
                     "expires_at": int(tok["expires_at"]),
                 },
             )
@@ -1169,15 +1191,18 @@ def cmd_sc_chains_batch(args: argparse.Namespace) -> int:
         can_mint = (len(failed) == 0) or (bool(getattr(args, "allow_partial", False)) and ready > 0)
         tok = mint_token(binding, ttl_s=600, summary=f"Batch chains-update for {len(prepared)} wallet(s)") if can_mint else None
         if tok:
+            now_s = int(time.time())
             _atomic_write_state(
                 get_state_dir() / "pending_chains_batch.json",
                 {
                     "op": "sc_chains_batch",
                     "plan_file": str(Path(args.plan_file).expanduser()),
                     "state_file": str(state_path),
+                    "summary": f"Batch chains-update ({ready}/{len(prepared)} wallet(s))",
                     "confirm_token": tok["confirm_token"],
                     "ready": ready,
-                    "expires_at": int(time.time()) + 600,
+                    "created_at": now_s,
+                    "expires_at": int(tok["expires_at"]),
                 },
             )
         out = {
@@ -1391,6 +1416,7 @@ def cmd_sc_offers_batch(args: argparse.Namespace) -> int:
         ok_all = bool(ok_pre and len(failed) == 0)
         tok = mint_token(binding, ttl_s=600, summary=f"Batch sell {format_poa_human(total_poa)} POA across {len(prepared)} offer(s)") if ok_all else None
         if tok:
+            now_s = int(time.time())
             _atomic_write_state(
                 get_state_dir() / "pending_offers_batch.json",
                 {
@@ -1399,9 +1425,11 @@ def cmd_sc_offers_batch(args: argparse.Namespace) -> int:
                     "state_file": str(state_path),
                     "max_poa": str(args.max_poa),
                     "total_poa": total_poa,
+                    "summary": f"Batch sell {format_poa_human(total_poa)} POA ({ready} offer(s))",
                     "confirm_token": tok["confirm_token"],
                     "ready": ready,
-                    "expires_at": int(time.time()) + 600,
+                    "created_at": now_s,
+                    "expires_at": int(tok["expires_at"]),
                 },
             )
         out = {
@@ -1643,6 +1671,7 @@ def cmd_sc_cancels_batch(args: argparse.Namespace) -> int:
         can_mint = (len(failed) == 0) or (bool(getattr(args, "allow_partial", False)) and ready > 0)
         tok = mint_token(binding, ttl_s=600, summary=f"Batch cancel {len(prepared)} expired offer(s) unlocking {format_poa_human(total_poa)} POA") if can_mint else None
         if tok:
+            now_s = int(time.time())
             _atomic_write_state(
                 get_state_dir() / "pending_cancels_batch.json",
                 {
@@ -1651,10 +1680,12 @@ def cmd_sc_cancels_batch(args: argparse.Namespace) -> int:
                     "state_file": str(state_path),
                     "total_poa": total_poa,
                     "live_verified_expired": live_verified_expired,
+                    "summary": f"Batch cancel {ready} expired offer(s) ({format_poa_human(total_poa)} POA)",
                     "items": [{"wallet": p["wallet"], "offer_id": p["offer_id"], "amount_poa": p["amount_poa"]} for p in prepared],
                     "confirm_token": tok["confirm_token"],
                     "ready": ready,
-                    "expires_at": int(time.time()) + 600,
+                    "created_at": now_s,
+                    "expires_at": now_s + 600,
                 },
             )
         out = {
@@ -1933,8 +1964,13 @@ def render_wave_price_picker(
 def render_buy_queue_card(
     q: Optional[Dict[str, Any]],
     takes: Optional[List[Dict[str, Any]]] = None,
+    *,
+    now_ts: Optional[int] = None,
 ) -> Tuple[str, List[List[Dict[str, str]]]]:
     """Build a concise plain-English Multi-Wave Buy Queue status card + inline buttons."""
+    from poaswap_status import format_countdown, format_progress_bar
+
+    now_s = int(now_ts if now_ts is not None else time.time())
     if not q or not q.get("active"):
         done_n = int((q or {}).get("completed_fills") or 0)
         tgt_n = int((q or {}).get("target_fills") or 0)
@@ -1962,20 +1998,28 @@ def render_buy_queue_card(
         1 for t in (takes or [])
         if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")
     )
-    next_note = (
-        "• Auto-stages 2-offer waves from non-AFK sellers <= cap for your ✅ Approve Swap as soon as one appears."
-        if q.get("skip_afk")
-        else "• Next wave auto-stages for your ✅ Approve Swap as soon as a slot frees."
-    )
+    bar = format_progress_bar(done_n, tgt_n)
+    has_live_wave_pending = any(bool(_load_active_pending_batches(op=p)) for p in ("sc_swap_take", "sc_take_complete", "sol_nonce_init"))
+    last_prompt = int(q.get("last_prompt_at") or 0)
+    prompt_age_s = max(0, now_s - last_prompt) if last_prompt else 0
+    is_stale_wait = bool(q.get("awaiting_user_tap") and not has_live_wave_pending and (not last_prompt or prompt_age_s >= 900))
+    if is_stale_wait:
+        next_note = f"• ⚠️ Previous Wave #{int(q.get('waves_staged') or 0)} approval expired {format_countdown(prompt_age_s)} ago (0 funds spent) — tap ⚡ Re-Stage Wave or ⏹️ Stop!"
+    elif q.get("awaiting_user_tap"):
+        next_note = f"• Approval waiting (staged {format_countdown(prompt_age_s)} ago) — tap ✅ Approve Swap on the card above."
+    elif q.get("skip_afk"):
+        next_note = "• Auto-stages 2-offer waves from non-AFK sellers <= cap for your ✅ Approve Swap as soon as one appears."
+    else:
+        next_note = "• Next wave auto-stages for your ✅ Approve Swap as soon as a slot frees."
     text = (
-        f"🔁 Multi-Wave Buy Queue — Active ({done_n}/{tgt_n} filled · {rem_n} left)\n"
+        f"🔁 Multi-Wave Buy Queue — Active ({bar} · {rem_n} left)\n"
         f"• Pair: {pair} · Cap: {px_s}\n"
         f"• Selection: {mode_s}{skip_s} · Wave size: {int(q.get('wave_size') or 2)} (open takes: {open_n}/2)\n"
         f"{next_note}"
     )
     rows = [
-        [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
-        [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback(pair=pair, poa_size=min(5_000_000, rem_n * 1_000_000), max_price=max_px)}],
+        [{"text": "⚡ Re-Stage Wave" if is_stale_wait else "🔄 Live Status", "callback_data": "psw:restage_wave" if is_stale_wait else "psw:live_status"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
+        [{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback(pair=pair, poa_size=min(5_000_000, rem_n * 1_000_000), max_price=max_px)}],
     ]
     return text, rows
 
@@ -1986,12 +2030,19 @@ def render_sc_takes_progress_card(
     check_count: int = 0,
     now_ts: Optional[int] = None,
     buy_queue: Optional[Dict[str, Any]] = None,
+    timings: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[List[Dict[str, str]]], bool]:
     """
     Build a concise, plain-English Live POA Buy Progress Card + inline action buttons.
     Returns `(text, inline_rows, has_active)`.
     """
+    from poaswap_status import fetch_live_swap_timings, format_clock_hm, format_countdown, format_progress_bar
+
     now_s = int(now_ts if now_ts is not None else time.time())
+    tm = timings if isinstance(timings, dict) else fetch_live_swap_timings(use_network=False, now_ts=now_s)
+    med_rcpt = format_countdown(tm.get("take_to_receipt_med_s"))
+    p90_rcpt = format_countdown(tm.get("take_to_receipt_p90_s"))
+    med_fill = format_countdown(tm.get("landed_to_fill_med_s"))
     q_active = buy_queue if (isinstance(buy_queue, dict) and buy_queue.get("active")) else None
     active = [t for t in takes if t.get("stage") in ("awaiting_receipt", "receipt_ready", "broadcast_sent")]
     ready = [t for t in active if t.get("stage") == "receipt_ready"]
@@ -2009,13 +2060,14 @@ def render_sc_takes_progress_card(
             ic = "✅" if t.get("stage") == "fill_submitted" else "🚫"
             lines.append(f"{ic} {short_id(t['offer_id'], 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — {t.get('stage')}")
         if q_active:
-            lines.append(f"• Wave Queue: {int(q_active.get('completed_fills') or 0)}/{int(q_active.get('target_fills') or 1)} filled (auto-stages next wave)")
+            bar = format_progress_bar(int(q_active.get("completed_fills") or 0), int(q_active.get("target_fills") or 1))
+            lines.append(f"• Wave Queue: {bar} (auto-stages next wave)")
         lines.append(f"• Updated {ts_str}")
         rows = [
-            [{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+            [{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status"}],
         ]
         if void_n > 0:
-            rows.append([{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback()}, {"text": "🔁 Wave Queue (8 asks)", "callback_data": "psw:queue_pick:8"}])
+            rows.append([{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback()}, {"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}])
         if q_active:
             rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
         return "\n".join(lines), rows, False
@@ -2030,29 +2082,33 @@ def render_sc_takes_progress_card(
         poa_s = format_poa_human(t.get("taker_receives_poa"))
         pay_s = f"{t.get('want_amount')} {t.get('asset')}"
         if st == "receipt_ready":
-            rem_m = max(0, (int(t.get("hold_until") or (now_s + 1800)) - now_s) // 60)
-            st_lbl = f"⚡ Seller receipt verified! (~{rem_m}m to complete)"
+            hu = int(t.get("hold_until") or (now_s + 1800))
+            st_lbl = f"⚡ Receipt verified! {format_countdown(hu - now_s)} left (~{format_clock_hm(hu)})"
         elif st == "broadcast_sent":
-            st_lbl = "📡 Payment sent — submitting POA fill"
+            age_s = max(0, now_s - int(t.get("created_at") or now_s))
+            st_lbl = f"📡 Payment sent {format_countdown(age_s)} ago · typical fill ~{med_fill}"
         else:
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
-            rem_m = max(0, (int(t.get("hold_s") or 1800) - age_s) // 60)
-            st_lbl = f"Waiting on seller receipt · ~{rem_m}m left"
+            hold_left = max(0, int(t.get("hold_s") or 1800) - age_s)
+            st_lbl = f"waiting {format_countdown(age_s)} · hold left {format_countdown(hold_left)} · typical sign ~{med_rcpt} (p90 {p90_rcpt})"
         slot_s = f" · slot {t['nonce_slot']}" if t.get("nonce_slot") is not None else ""
         lines.append(f"• #{idx_t} {oid}: {poa_s} POA ({pay_s}{slot_s}) — {st_lbl}")
 
     if q_active:
-        lines.append(f"• Wave Queue: {int(q_active.get('completed_fills') or 0)}/{int(q_active.get('target_fills') or 1)} filled (auto-stages next wave)")
+        bar = format_progress_bar(int(q_active.get("completed_fills") or 0), int(q_active.get("target_fills") or 1))
+        lines.append(f"• Wave Queue: {bar} (auto-stages next wave)")
     chk_s = f"Check #{check_count} · " if check_count > 0 else ""
-    lines.append(f"• {chk_s}Last checked {ts_str} (auto-checks every ~1m)")
+    next_hm = format_clock_hm(now_s + 60)
+    lines.append(f"• {chk_s}Updated {ts_str} · auto-checks ~1m (next ~{next_hm})")
     if ready:
         rows = [
             [{"text": "✅ Complete Swap Take", "callback_data": "psw:confirm:sc_take_complete"}, {"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}],
-            [{"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+            [{"text": "🔄 Live Status", "callback_data": "psw:live_status"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
         ]
     else:
         rows = [
-            [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
+            [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status"}],
+            [{"text": "📊 Book & Price", "callback_data": "psw:book"}],
         ]
     if q_active:
         rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
@@ -2741,13 +2797,16 @@ def _stage_sc_complete_pointer(ready_takes: List[Dict[str, Any]], *, ttl_s: int 
         allow_long_ttl=True,
         summary=f"Complete {len(ready_takes)} verified self-custody POA buy(s)",
     )
+    now_s = int(time.time())
     _atomic_write_state(
         get_state_dir() / "pending_sc_complete.json",
         {
             "op": "sc_take_complete",
             "offers": [t["offer_id"] for t in ready_takes],
+            "summary": f"Complete {len(ready_takes)} verified POA buy(s)",
             "confirm_token": tok["confirm_token"],
             "ready": len(ready_takes),
+            "created_at": now_s,
             "expires_at": int(tok["expires_at"]),
         },
     )
@@ -3178,6 +3237,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             allow_long_ttl=True,
             summary=f"Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA for {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} (receipt-first)",
         )
+        now_stage_s = int(time.time())
         _atomic_write_state(
             get_state_dir() / "pending_sc_take.json",
             {
@@ -3187,8 +3247,10 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 "offers": [o["offer_id"] for o in offers_info],
                 "offers_info": compact_cached_offers,
                 "allow_recent_blockhash": allow_recent_bh,
+                "summary": f"Buy {format_poa_human(format_micros_to_poa(total_recv_m))} POA for {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']}",
                 "confirm_token": tok["confirm_token"],
                 "ready": len(offers_info),
+                "created_at": now_stage_s,
                 "expires_at": int(tok["expires_at"]),
             },
         )
@@ -3248,6 +3310,13 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                         {"text": "📣 Post Buy Intent (RFQ)", "callback_data": rfq_cb},
                         {"text": "📊 Live Sellers", "callback_data": "psw:queue_pick:8"},
                     ]]
+            from poaswap_status import fetch_live_swap_timings, format_clock_hm, format_countdown
+
+            tm = fetch_live_swap_timings(use_network=True)
+            exp_rem_s = max(0, int(tok["expires_at"]) - now_stage_s)
+            exp_hm = format_clock_hm(int(tok["expires_at"]))
+            med_rcpt = format_countdown(tm.get("take_to_receipt_med_s"))
+            p90_rcpt = format_countdown(tm.get("take_to_receipt_p90_s"))
             tg_res = send_preset(
                 preset_name,
                 text=(
@@ -3257,6 +3326,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                     f"• Pay: {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']} from {c_doc.get('label') or c_alias} ({bal_human})\n"
                     f"• Offers ({len(display_items)}):\n{o_lines}\n"
                     f"{rfq_hint}"
+                    f"• Timing: Approval expires in {format_countdown(exp_rem_s)} (~{exp_hm}) · typical seller sign ~{med_rcpt} (p90 {p90_rcpt})\n"
                     f"• Safety: Signs offline & holds payment — 0 {offers_info[0]['want_asset']} sent until seller signs release receipt.\n\n"
                     f"Tap ✅ Approve Swap:"
                 ),
@@ -3784,7 +3854,9 @@ def maybe_prompt_next_buy_wave(
         if _load_active_pending_batches(op=pending_op):
             return {"active": True, "staged": False, "reason": "pending_approval_exists", "pending_op": pending_op}
 
-    # Never spam duplicate wave cards every few minutes when a wave was already sent and untouched
+    # Never spam duplicate wave cards when a wave was already sent and untouched;
+    # stale waves (>=15m old) surface ONE recovery card via poaswap_watch/poaswap_status
+    # and wait for explicit user tap (`psw:restage_wave` / force_stage=True).
     if not force_stage and q.get("awaiting_user_tap"):
         return {"active": True, "staged": False, "reason": "awaiting_user_tap"}
 
@@ -4100,6 +4172,7 @@ def cmd_intent_post(args: argparse.Namespace) -> int:
     )
     if args.dry_run or not args.confirm:
         tok = mint_token(binding, summary=f"Post buy intent {args.size} POA on {args.pair} <= {args.max_price}/1M")
+        now_i = int(time.time())
         _atomic_write_state(
             get_state_dir() / "pending_intent_post.json",
             {
@@ -4109,8 +4182,10 @@ def cmd_intent_post(args: argparse.Namespace) -> int:
                 "size": str(args.size),
                 "max_price": str(args.max_price),
                 "ttl": int(args.ttl),
+                "summary": f"Buy intent {format_poa_human(args.size)} POA on {args.pair} <= {args.max_price}",
                 "confirm_token": tok["confirm_token"],
                 "ready": 1,
+                "created_at": now_i,
                 "expires_at": int(tok["expires_at"]),
             },
         )

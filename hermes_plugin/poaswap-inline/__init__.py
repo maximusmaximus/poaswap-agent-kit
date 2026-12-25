@@ -39,7 +39,7 @@ HEARTBEAT_INTERVAL_S = 5.0
 CONFIRM_MAX_RETRIES = 3
 CONFIRM_RETRY_BACKOFFS: Tuple[float, ...] = (2.0, 4.0)
 _NON_RETRYABLE_BROADCAST_OPS = frozenset({"sc_take_complete", "sol_nonce_init"})
-_MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_")
+_MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_", "psw:restage_wave", "psw:heal_queue")
 
 # Chat-wide concurrency lock: prevents tapping ANY other button in the same chat while running.
 _CHAT_IN_FLIGHT: Dict[str, Dict[str, Any]] = {}
@@ -163,6 +163,11 @@ def _resolve_confirm_op(hint: str) -> Optional[str]:
         return "sc_take_complete"
     if len(ops) == 1:
         return ops[0]
+    if hint == "auto":
+        for cand in ("sc_take_complete", "sc_swap_take", "sc_cancels_batch", "sc_offers_batch", "sc_chains_batch", "poaswap_intent_post"):
+            if cand in ops:
+                return cand
+        return ops[-1]
     hint_map = {
         "swap": ("sc_swap_take", "sc_swap_offer", "sc_take_complete"),
         "crypto": ("sol_nonce_init",),
@@ -196,27 +201,27 @@ def _describe_action(action: str) -> Dict[str, Any]:
             "sc_swap_take": (
                 "Approving Swap",
                 "⏳ Approving Swap (0 SOL sent)...",
-                "⏳ Approving Swap — Signing SOL payment offline & registering with minepoa.com (0 SOL sent yet). Buttons are locked; please wait...",
+                "⏳ Approving Swap — Signing SOL payment offline & registering with minepoa.com (~5–20s, 0 SOL sent yet). Buttons are locked; please wait...",
             ),
             "sc_take_complete": (
                 "Completing Swap",
                 "⏳ Broadcasting payment & claiming...",
-                "⏳ Completing Swap — Verifying seller receipt offline, broadcasting payment ONCE & submitting POA swap-fill. Buttons are locked; please wait...",
+                "⏳ Completing Swap — Verifying seller receipt offline, broadcasting payment ONCE & submitting POA swap-fill (~10–30s). Buttons are locked; please wait...",
             ),
             "sol_nonce_init": (
                 "Setting Up Solana Nonce",
                 "⏳ Initializing Solana nonce...",
-                "⏳ Initializing Solana durable nonce slot(s) on-chain (~10–20s). Buttons are locked; please wait...",
+                "⏳ Initializing Solana durable nonce slot(s) on-chain (~10–25s). Buttons are locked; please wait...",
             ),
             "poaswap_intent_post": (
                 "Publishing Buy Intent",
                 "⏳ Signing & posting RFQ...",
-                "⏳ Publishing Buy Intent (RFQ) — Signing locally & posting to poaswap.io (0 funds locked). Buttons are locked; please wait...",
+                "⏳ Publishing Buy Intent (RFQ) — Signing locally & posting to poaswap.io (~3–8s, 0 funds locked). Buttons are locked; please wait...",
             ),
             "sc_cancels_batch": (
                 "Cancelling Expired Offers",
                 "⏳ Submitting offer cancels...",
-                "⏳ Cancelling Expired Offers — Submitting on-ledger cancels to unlock escrowed POA. Buttons are locked; please wait...",
+                "⏳ Cancelling Expired Offers — Submitting on-ledger cancels to unlock escrowed POA (~5–20s). Buttons are locked; please wait...",
             ),
             "sc_offers_batch": (
                 "Submitting Batch Offers",
@@ -308,7 +313,37 @@ def _describe_action(action: str) -> Dict[str, Any]:
         "psw:balances": (
             "Loading Crypto Balances",
             "⏳ Fetching crypto balances...",
-            "⏳ Fetching live Solana/EVM vault balances...",
+            "⏳ Fetching live Solana/EVM vault balances (~3–8s)...",
+        ),
+        "psw:live_status": (
+            "Loading Live Status & ETAs",
+            "⏳ Reading live status & ETAs...",
+            "⏳ Checking active approvals, orders, timers & POASwap v1/v2 status (~2–6s)...",
+        ),
+        "psw:live_status_edit": (
+            "Refreshing Live Status",
+            "⏳ Refreshing live status & ETAs...",
+            "⏳ Checking active approvals, orders, timers & POASwap v1/v2 status (~2–6s)...",
+        ),
+        "psw:refresh_all": (
+            "Polling & Refreshing All",
+            "⏳ Polling receipts & status...",
+            "⏳ Polling seller receipts, clearing expired flags & refreshing live ETAs (~3–12s)...",
+        ),
+        "psw:restage_wave": (
+            "Re-Staging Buy Wave",
+            "⏳ Scanning book & staging wave...",
+            "⏳ Checking Swap v1/v2 status, clearing stale wave flag & staging next wave (~5–20s, 0 funds spent)...",
+        ),
+        "psw:heal_queue": (
+            "Healing Stale Queue",
+            "⏳ Clearing expired flags...",
+            "⏳ Clearing expired approval pointers & stuck wave flags (0 funds spent, ~1–4s)...",
+        ),
+        "psw:direction_menu": (
+            "Loading Action Menu",
+            "⏳ Opening action menu...",
+            "⏳ Loading state-aware action buttons (~1–2s)...",
         ),
     }
     if action in table:
@@ -777,6 +812,76 @@ def _execute_psw_action(
             "text": f"⏹️ Wave Queue Stopped ({_now_hms()}) — {done_n}/{tgt_n} filled. Already-open buys stay tracked.",
             "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}]],
         }
+
+    if action in ("psw:live_status", "psw:live_status_edit"):
+        import poaswap_status
+
+        live = poaswap_status.collect_live_state(include_network=True)
+        txt, rows = poaswap_status.render_live_status_board(live)
+        return {
+            "ok": True,
+            "mode": "edit" if action == "psw:live_status_edit" else "reply",
+            "preserve_context": False,
+            "toast": "Live status updated",
+            "text": txt,
+            "inline_rows": rows,
+        }
+
+    if action == "psw:refresh_all":
+        import poaswap_status
+
+        takes = poaswap_exec.list_sc_takes()
+        newly_ready = []
+        for t in takes:
+            if t.get("stage") == "awaiting_receipt":
+                pr = poaswap_exec.poll_sc_take_receipt(t, min_interval_s=10)
+                if pr.get("status") == "receipt_ready":
+                    newly_ready.append(t)
+        if newly_ready:
+            poaswap_exec._stage_sc_complete_pointer(newly_ready, ttl_s=1800)
+        heal_res = poaswap_status.heal_stale_approvals_and_queue()
+        live = poaswap_status.collect_live_state(include_network=True)
+        txt, rows = poaswap_status.render_live_status_board(live)
+        toast = "⚡ Seller receipt verified!" if newly_ready else ("🧹 Cleared stale queue flag" if heal_res.get("healed") else "🔄 Refreshed")
+        return {"ok": True, "mode": "edit", "preserve_context": False, "toast": toast, "text": txt, "inline_rows": rows}
+
+    if action == "psw:heal_queue":
+        import poaswap_status
+
+        heal_res = poaswap_status.heal_stale_approvals_and_queue()
+        live = poaswap_status.collect_live_state(include_network=True)
+        txt, rows = poaswap_status.render_live_status_board(live)
+        toast = "🧹 Stale queue healed (0 funds spent)" if heal_res.get("healed") else "✅ Already clean"
+        return {"ok": True, "mode": "edit", "preserve_context": False, "toast": toast, "text": txt, "inline_rows": rows}
+
+    if action == "psw:restage_wave":
+        import poaswap_status
+
+        poaswap_status.heal_stale_approvals_and_queue()
+        live_pre = poaswap_status.collect_live_state(include_network=True)
+        cls_pre = poaswap_status.classify_action_state(live_pre)
+        if cls_pre["swaps_upgrading_v2"]:
+            msg_v2, rows_v2 = poaswap_status.render_state_buttons("swaps-upgrading-v2", live=live_pre)
+            return {"ok": False, "mode": "reply", "toast": "Swap v1 paused — Swap v2 live", "text": msg_v2, "inline_rows": rows_v2}
+        q_now = poaswap_exec.load_buy_queue()
+        if not q_now or not q_now.get("active"):
+            msg_i, rows_i = poaswap_status.render_state_buttons("idle", text="ℹ️ No active Wave Queue right now — start one or buy 2 POA below (0 funds spent):", live=live_pre)
+            return {"ok": True, "mode": "reply", "toast": "Queue is idle", "text": msg_i, "inline_rows": rows_i}
+        wres = poaswap_exec.maybe_prompt_next_buy_wave(completed_delta=0, notify=True, force_stage=True)
+        if wres.get("staged"):
+            return {"ok": True, "mode": "restore", "toast": f"⚡ Wave #{wres.get('wave')} staged below!", "status_note": f"✅ Staged Wave #{wres.get('wave')} card below ({_now_hms()})."}
+        code_w = str(wres.get("code") or wres.get("reason") or "NOT_STAGED")
+        err_w = _clean_error_text(code_w, str(wres.get("error") or f"Could not stage next wave ({code_w})."))
+        st_k = "swaps-upgrading-v2" if "V2" in code_w.upper() else "stale-wave"
+        msg_w, rows_w = poaswap_status.render_state_buttons(st_k, text=f"⚠️ {err_w}", live=live_pre)
+        return {"ok": False, "mode": "reply", "toast": f"Not staged: {code_w}", "text": msg_w, "inline_rows": rows_w}
+
+    if action == "psw:direction_menu":
+        import poaswap_status
+
+        live = poaswap_status.collect_live_state(include_network=False)
+        msg_d, rows_d = poaswap_status.render_state_buttons("needs-direction", live=live)
+        return {"ok": True, "mode": "reply", "toast": "Choose next action", "text": msg_d, "inline_rows": rows_d}
 
     if action == "psw:queue_status":
         txt, rows = poaswap_exec.render_buy_queue_card(poaswap_exec.load_buy_queue(), poaswap_exec.list_sc_takes())

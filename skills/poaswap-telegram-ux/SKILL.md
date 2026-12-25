@@ -1,16 +1,46 @@
 ---
 name: poaswap-telegram-ux
-description: "Clean mobile Telegram formatting for POASWAP-AGENT: pre-formatted --card summaries, persistent 8-button Kitchen Sink menu, contextual confirmation gates, and 1-2 line Status + ETA lifecycle updates."
+description: "Clean mobile Telegram formatting for POASWAP-AGENT: unified Live Status & ETA Board, countdown/progress bars, state-aware inline buttons (psw:*), Kitchen Sink menu, and lifecycle updates."
 ---
 
-# `poaswap-telegram-ux` — Clean Mobile Cards, Kitchen Sink Buttons & Lifecycle Updates
+# `poaswap-telegram-ux` — Live Status, ETAs & State-Aware Buttons
 
-Three ironclad rules:
-1. **Inline Action Buttons, Clean Kitchen Sink:** Confirmation, receipt-ready, buy-progress, expired-offers, and swap action presets (`confirm-*`, `receipt-ready`, `swaps`, `expired-offers`, `sc-take-progress`) automatically send **inline keyboards (`psw:*`) directly under the message** — handled natively by the `poaswap-inline` plugin with per-message double-tap locks and zero LLM tokens! The persistent bottom Kitchen Sink (`ReplyKeyboardMarkup`) stays clean for top-level navigation only.
-2. **Live In-Place Progress Cards (`editMessageText`):** Long-running waits (like self-custody POA buys awaiting seller receipts) edit a single Telegram progress card in-place on every watcher tick (`Check #N · Last checked HH:MM:SS · ~Xm left`) with an inline `🔄 Check Now` button — zero spam, full visibility!
-3. **Use Built-In `--card` Outputs Verbatim & Never Call Bare `post`:** Return `--card` output directly (1–4 lines max elsewhere). Bare `post` calls without `--text` are physically skipped.
+Four ironclad rules:
+1. **Inline State Buttons, Clean Kitchen Sink:** Approvals, live buy progress, blocked/paused alerts, stale-wave recovery, and direction prompts render **inline (`psw:*`) directly under the message** via `poaswap-inline` — zero double-tap interrupts, zero bottom-menu clutter, zero LLM tokens! The persistent bottom Kitchen Sink (`ReplyKeyboardMarkup`) stays clean for top-level navigation only.
+2. **Always Tell User What's Happening + Time Left / ETA:** Include exact countdowns (`expires in 12m (~14:30)`), progress bars (`▓▓░░░░░░ 2/8`), elapsed wait + hold left, and live `/api/v1/timings` medians/p90s (`seller ETA ~2m (p90 38m)`).
+3. **In-Place Edits (`editMessageText`):** Both the Live Buy Progress Card and Live Status & ETA Board refresh in-place when tapped (`🔄 Check Now`, `🔄 Live Status`, `🔄 Refresh Status`).
+4. **Verbatim `--card` & Zero Bare `post`:** Keep non-card replies to 1–4 plain-English lines. Bare `post` calls without `--text` are physically skipped.
 
-## 1. Clean Mobile Card Commands
+## 1. Live Status, ETA & Stale-Queue Commands (`poaswap_status.py`)
+
+```bash
+# Unified Live Status & ETA Board (Swap v1/v2 state, approval countdowns, active buys, txs, jobs, queue)
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_status.py board --card
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_status.py board --notify
+
+# Detect & heal expired pending_*.json pointers or stuck buy_queue awaiting_user_tap flags (0 funds spent)
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_status.py check-stale --heal --notify
+
+# Send state-matched inline buttons for approval or direction
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_status.py next-buttons --state auto --notify
+```
+
+## 2. State-to-Button Matrix
+
+| State | Button Preset / Key | Inline Actions Provided |
+| --- | --- | --- |
+| Receipt ready (urgent) | `receipt-ready` | `✅ Complete Swap Take`, `🔄 Live Status`, `❌ Cancel` |
+| Pending approval | `approval-needed` / `confirm-*` | `✅ Approve Pending`, `❌ Cancel`, `🔄 Live Status`, `⏭️ Skip AFK Sellers` |
+| Waiting on seller receipt | `awaiting-receipt` / `sc-take-progress` | `🔄 Check Now`, `🔄 Live Status`, `📊 Book & Price`, `⏹️ Stop Wave Queue` |
+| Tx / 202 job in-flight | `in-flight-watch` | `🔄 Refresh Status`, `🪙 POA Balances`, `💳 Wallet Balances` (DO NOT RESEND) |
+| Wave approval expired | `stale-wave` | `⚡ Re-Stage Wave`, `⏭️ Skip AFK Sellers`, `📣 Post Buy Intent (RFQ)`, `⏹️ Stop Wave Queue` |
+| Swap v1 paused / v2 live | `swaps-upgrading-v2` | `🔄 Refresh Status`, `📊 Book & Price`, `⏹️ Stop Wave Queue`, `🧭 Other Actions` |
+| Upstream paused / busy | `blocked-upstream` | `🔄 Refresh Status`, `📣 Post Buy Intent (RFQ)`, `⏭️ Skip AFK Sellers`, `⏹️ Stop Wave Queue` |
+| Transient safe failure | `retry-safe` | `🔄 Refresh & Retry`, `⚡ Buy Best 2 POA`, `⏭️ Skip AFK Sellers`, `📣 Post Buy Intent (RFQ)` |
+| Need user direction | `needs-direction` | `⚡ Buy Best 2 POA`, `⏭️ Skip AFK Sellers`, `🔁 Wave Queue (8 asks)`, `📣 Post Buy Intent (RFQ)`, `🧹 Cancel Expired`, `🔄 Live Status` |
+| Partial batch outcome | `partial-batch` | `🔄 Refresh Status`, `🧹 Scan Expired Offers`, `📜 My Swaps`, `🪙 POA Balances` |
+
+## 3. Clean Mobile Card Commands
 
 ```bash
 {{PY_BIN}} {{REPO_DIR}}/bin/poaswap_cli.py status --card
@@ -27,46 +57,22 @@ Three ironclad rules:
 {{PY_BIN}} {{REPO_DIR}}/bin/poa_venice_keys.py status --card
 ```
 
-## 2. Button Presets
+## 4. Lifecycle Helpers & Button Presets
 
 ```bash
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_notify.py awaiting --name "Buy POA" --expires-in "15m" --eta "~2m"
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_notify.py direction --prompt "Next step?" --context "2 sellers skipped."
+{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_notify.py blocked --name "Buy POA" --code "SWAPS_UPGRADING_V2" --reason "Swap v1 paused while v2 is live."
+{{REPO_DIR}}/bin/poaswap-tg-buttons.sh live-status --text "📊 Live Status & ETAs:"
+{{REPO_DIR}}/bin/poaswap-tg-buttons.sh needs-direction --text "🧭 Choose how to proceed:"
+{{REPO_DIR}}/bin/poaswap-tg-buttons.sh blocked-upstream --text "🚧 Upstream paused:"
+{{REPO_DIR}}/bin/poaswap-tg-buttons.sh stale-wave --text "⚠️ Wave expired — choose next step:"
+{{REPO_DIR}}/bin/poaswap-tg-buttons.sh retry-safe --text "⚠️ Transient blip (0 funds spent):"
 {{REPO_DIR}}/bin/poaswap-tg-buttons.sh kitchen-sink
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh tracker --text "📒 PoA Accounts Tracker:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-tracker --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh crypto-wallet --text "💳 Exclusive Agent Crypto Wallet:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-crypto-tx --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-large-crypto-tx --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-batch --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-swap --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-spend --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-large-spend --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-key --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-plan --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh confirm-venice --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh receipt-ready --text "..."
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh keys --text "🔑 Choose a key action:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh swaps --text "⚡ Choose a POASwap buy/sell action:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh site-tools --text "⚙️ Choose a POASwap.io site tool:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh intents --text "📣 Choose an RFQ/alert action:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh network --text "⛏️ Choose a network action:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-chain --text "🌐 Which chain?"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-batch-chain --text "📦 Which batch engine?"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-pair --text "💱 Which trading pair?"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-side --text "⚡ Buy or sell POA?"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-amount-poa --text "🪙 How much POA?"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-ttl --text "⏱️ Choose TTL:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-ladder-steps --text "🪜 How many rungs?"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh ask-yes-no --text "❓ Confirm?"
-{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_notify.py ask --question "..." --option "Option A" --option "Option B"
-{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_notify.py pick-wallet --question "🔑 Choose wallet:"
-{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_notify.py pick-offer --question "⚡ Choose open offer:"
-{{REPO_DIR}}/bin/poaswap-tg-buttons.sh retry --text "..."
 ```
 
-## 3. Clean Formatting & Zero-Burn Cron Checklist
-- **Strict 1–4 Line Reply Cap:** Outside verbatim `--card` output (or explicit `"why"`/`"details"` requests), keep replies to 1–4 short plain lines. Never dump retry logs, raw JSON, or essays.
-- **Zero-LLM Cron Jobs (`no_agent: true`):** NEVER schedule an LLM agent cron (`no_agent: false`) to run deterministic scripts, polling, splits, or bidding. Always use `no_agent: true` (`script: <name>.sh` in `~/.hermes/profiles/poaswap/scripts/`) or a `systemd --user` timer, and print **nothing** to stdout on no-op (empty stdout = silent success, 0 tokens, 0 Telegram spam).
-- Flat literal rendered paths (`{{PY_BIN}} {{REPO_DIR}}/bin/...`) ONLY (zero `$HOME`, `cd &&`, `; echo`, or pipes).
-- Zero inline backtick blobs on wallet/balance summaries.
-- Clean human amounts (`10M POA`, `100 POA`, `0.3 SOL`, `f272d5…1a5b`) — never `.000000` in prose.
-- Real newlines only (zero literal `\n`).
+## 5. Formatting & Zero-Burn Cron Checklist
+- **Strict 1–4 Line Reply Cap:** Never dump retry logs, raw JSON, or essays.
+- **Zero-LLM Cron Jobs (`no_agent: true`):** Deterministic polling/status checks always use `no_agent: true` or `systemd --user` timers with empty stdout on no-op.
+- Flat literal paths ONLY (no `$HOME`, `cd &&`, `;`, or pipes).
+- Clean human amounts (`10M POA`, `0.3 SOL`, `f272d5…1a5b`), real newlines only (zero literal `\n`).

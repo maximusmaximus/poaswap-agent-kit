@@ -556,6 +556,35 @@ INLINE_ACTION_PRESETS: Dict[str, List[List[Dict[str, str]]]] = {
     "sc-take-progress": [
         [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
     ],
+    "live-status": [
+        [{"text": "🔄 Refresh Status", "callback_data": "psw:refresh_all"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
+        [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🧭 Other Actions", "callback_data": "psw:direction_menu"}],
+    ],
+    "approval-needed": [
+        [{"text": "✅ Approve Pending", "callback_data": "psw:confirm:auto"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
+        [{"text": "🔄 Live Status", "callback_data": "psw:live_status_edit"}, {"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}],
+    ],
+    "needs-direction": [
+        [{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}],
+        [{"text": "🔁 Wave Queue (8 asks)", "callback_data": "psw:queue_pick:8"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": "psw:stage_rfq:SOL-solana:2000000:0.0045"}],
+        [{"text": "🧹 Cancel Expired", "callback_data": "psw:stage_cancels"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status_edit"}],
+    ],
+    "blocked-upstream": [
+        [{"text": "🔄 Refresh Status", "callback_data": "psw:refresh_all"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": "psw:stage_rfq:SOL-solana:2000000:0.0045"}],
+        [{"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
+    ],
+    "stale-wave": [
+        [{"text": "⚡ Re-Stage Wave", "callback_data": "psw:restage_wave"}, {"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}],
+        [{"text": "📣 Post Buy Intent (RFQ)", "callback_data": "psw:stage_rfq:SOL-solana:2000000:0.0045"}, {"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}],
+    ],
+    "in-flight-watch": [
+        [{"text": "🔄 Refresh Status", "callback_data": "psw:refresh_all"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+        [{"text": "💳 Wallet Balances", "callback_data": "psw:balances"}],
+    ],
+    "retry-safe": [
+        [{"text": "🔄 Refresh & Retry", "callback_data": "psw:refresh_all"}, {"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}],
+        [{"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}, {"text": "📣 Post Buy Intent (RFQ)", "callback_data": "psw:stage_rfq:SOL-solana:2000000:0.0045"}],
+    ],
 }
 
 
@@ -821,6 +850,62 @@ def notify_process_failed(
     return send_preset(preset, text="\n".join(lines), bot_token=bot_token, chat_id=chat_id)
 
 
+def notify_awaiting_approval(
+    process_name: str,
+    *,
+    summary: str = "",
+    expires_in: str = "15m",
+    eta: str = "",
+    safety_status: str = "🛡️ 0 funds spent until you tap Approve.",
+    preset: str = "approval-needed",
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Send an approval-needed alert with exact expiry countdown, expected ETA & inline buttons."""
+    lines = [f"⏳ Approval Needed — {process_name} (expires in {expires_in})"]
+    if summary:
+        lines.append(summary)
+    if eta:
+        lines.append(f"• Expected time after tap: {eta}")
+    lines.append(f"• {safety_status}")
+    return send_preset(preset, text="\n".join(lines), bot_token=bot_token, chat_id=chat_id)
+
+
+def notify_needs_direction(
+    prompt: str,
+    *,
+    context: str = "",
+    preset: str = "needs-direction",
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Ask the user for direction with state-appropriate inline action buttons (no typing needed)."""
+    lines = [f"🧭 {prompt}"]
+    if context:
+        lines.append(context)
+    return send_preset(preset, text="\n".join(lines), bot_token=bot_token, chat_id=chat_id)
+
+
+def notify_blocked(
+    process_name: str,
+    *,
+    reason: str,
+    code: str = "",
+    eta: str = "",
+    safety_status: str = "🛡️ 0 funds spent.",
+    preset: str = "blocked-upstream",
+    bot_token: Optional[str] = None,
+    chat_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Send a clear blocked/paused notice with next-step inline recovery buttons."""
+    tag = f" ({code})" if code else ""
+    lines = [f"🚧 Blocked — {process_name}{tag}", f"• {reason}"]
+    if eta:
+        lines.append(f"• Check back / ETA: {eta}")
+    lines.append(f"• {safety_status}")
+    return send_preset(preset, text="\n".join(lines), bot_token=bot_token, chat_id=chat_id)
+
+
 def build_question_rows(
     options: List[str],
     *,
@@ -1067,6 +1152,27 @@ def main() -> int:
     p_fail.add_argument("--safety", default="🛡️ 0 POA spent — safe to retry.")
     p_fail.add_argument("--preset", default="retry")
 
+    p_aw = sub.add_parser("awaiting", help="Notify user an approval is waiting with expiry & ETA")
+    p_aw.add_argument("--name", required=True)
+    p_aw.add_argument("--summary", default="")
+    p_aw.add_argument("--expires-in", default="15m")
+    p_aw.add_argument("--eta", default="")
+    p_aw.add_argument("--safety", default="🛡️ 0 funds spent until you tap Approve.")
+    p_aw.add_argument("--preset", default="approval-needed")
+
+    p_dir = sub.add_parser("direction", help="Ask user for direction with inline action buttons")
+    p_dir.add_argument("--prompt", required=True)
+    p_dir.add_argument("--context", default="")
+    p_dir.add_argument("--preset", default="needs-direction")
+
+    p_blk = sub.add_parser("blocked", help="Notify user a task is blocked with inline recovery buttons")
+    p_blk.add_argument("--name", required=True)
+    p_blk.add_argument("--code", default="")
+    p_blk.add_argument("--reason", required=True)
+    p_blk.add_argument("--eta", default="")
+    p_blk.add_argument("--safety", default="🛡️ 0 funds spent.")
+    p_blk.add_argument("--preset", default="blocked-upstream")
+
     args = parser.parse_args()
     if args.cmd == "buttons":
         res = send_preset(args.preset, text=args.text, custom_buttons=args.buttons, silent=args.silent)
@@ -1118,6 +1224,30 @@ def main() -> int:
             step=args.step,
             error_code=args.code,
             reason=args.reason,
+            safety_status=args.safety,
+            preset=args.preset,
+        )
+    elif args.cmd == "awaiting":
+        res = notify_awaiting_approval(
+            args.name,
+            summary=args.summary,
+            expires_in=args.expires_in,
+            eta=args.eta,
+            safety_status=args.safety,
+            preset=args.preset,
+        )
+    elif args.cmd == "direction":
+        res = notify_needs_direction(
+            args.prompt,
+            context=args.context,
+            preset=args.preset,
+        )
+    elif args.cmd == "blocked":
+        res = notify_blocked(
+            args.name,
+            code=args.code,
+            reason=args.reason,
+            eta=args.eta,
             safety_status=args.safety,
             preset=args.preset,
         )

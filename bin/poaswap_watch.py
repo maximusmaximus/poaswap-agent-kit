@@ -43,6 +43,13 @@ from poa_tx_guard import (
 from poaswap_cli import rest_get
 from poaswap_keys import load_hosted_account
 from poaswap_notify import notify_process_completed, notify_process_failed, send_inline, send_preset, send_telegram
+from poaswap_status import (
+    classify_action_state,
+    collect_live_state,
+    format_countdown,
+    heal_stale_approvals_and_queue,
+    render_state_buttons,
+)
 
 TERMINAL_SWAP_STAGES = frozenset({"filled", "released", "expired", "cancelled", "refunded", "failed", "delisted"})
 TX_POLL_INTERVAL_S = 120
@@ -133,11 +140,13 @@ def process_txs(q: Dict[str, Any]) -> Dict[str, Any]:
         is_quiet = bool(it.get("quiet_watch")) or str(it.get("tx_type") or "") == "chains-update"
         if new_st == STATE_REJECTED_DEFINITIVE:
             if not is_quiet:
+                el_s = format_countdown(max(0, now_s - int(it.get("created_at") or now_s)))
                 notify_process_failed(
-                    f"POA Tx {short_id(txid)}",
+                    f"POA Tx {short_id(txid)} ({el_s})",
                     error_code=str(verdict.get("reject_code") or "REJECTED"),
                     reason=str(verdict.get("reject_hint") or "Rejected by ledger"),
                     safety_status="🛡️ 0 POA spent — safe to rebuild with fresh nonce.",
+                    preset="retry-safe",
                 )
             del items[txid]
             retired += 1
@@ -150,13 +159,15 @@ def process_txs(q: Dict[str, Any]) -> Dict[str, Any]:
 
     if len(peer_final_alerts) == 1:
         it = peer_final_alerts[0]
+        el_s = format_countdown(max(0, now_s - int(it.get("created_at") or now_s)))
         notify_process_completed(
-            f"POA {it.get('tx_type', 'transfer')} final ({it.get('wallet_alias')})",
+            f"POA {it.get('tx_type', 'transfer')} final ({it.get('wallet_alias')} · {el_s})",
             summary=f"{format_poa_human(it.get('amount_poa'))} POA -> {short_id(it.get('to_addr'))}",
             receipt=short_id(it.get("txid")),
+            preset="live-status",
         )
     elif len(peer_final_alerts) > 1:
-        send_telegram(f"✅ {len(peer_final_alerts)} POA transactions confirmed peer-final.")
+        send_preset("live-status", text=f"✅ {len(peer_final_alerts)} POA transactions confirmed peer-final.")
     return {"checked": len(due_ids), "retired": retired, "remaining": len(items)}
 
 
@@ -185,21 +196,24 @@ def process_jobs(q: Dict[str, Any]) -> Dict[str, Any]:
             del jobs[jid]
             done_cnt += 1
         elif c == 408:
+            el_s = format_countdown(max(0, now_s - int(job.get("created_at") or now_s)))
             notify_process_failed(
-                f"Queued {job.get('op')} expired",
+                f"Queued {job.get('op')} expired ({el_s})",
                 error_code="JOB_EXPIRED_408",
                 reason="Sat in queue past 30m — do not auto-resubmit; check state first.",
-                safety_status="🔒 Verify /api/hosted/me before taking any new action.",
+                safety_status="🔒 Verify live status before taking any new action.",
+                preset="in-flight-watch",
             )
             del jobs[jid]
             done_cnt += 1
         elif c in (404, 410):
-            send_telegram(f"🟡 Queued {job.get('op')} job forgotten (HTTP {c}) — read /api/hosted/me to verify state before acting.")
+            el_s = format_countdown(max(0, now_s - int(job.get("created_at") or now_s)))
+            send_preset("in-flight-watch", text=f"🟡 Queued {job.get('op')} job forgotten after {el_s} (HTTP {c}) — verify live status before acting.")
             del jobs[jid]
             done_cnt += 1
         else:
             if now_s - int(job.get("created_at") or now_s) > 2100:
-                send_telegram(f"🟡 Queued {job.get('op')} status UNKNOWN after 35m — check /api/hosted/me; DO NOT resubmit.")
+                send_preset("in-flight-watch", text=f"🟡 Queued {job.get('op')} status UNKNOWN after 35m — DO NOT resubmit; tap Refresh Status.")
                 del jobs[jid]
                 done_cnt += 1
             else:
@@ -343,17 +357,54 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
         load_buy_queue,
         maybe_prompt_next_buy_wave,
         poll_sc_take_receipt,
+        save_buy_queue,
         save_sc_take,
         upsert_sc_takes_progress_card,
     )
+
+    heal_rep = heal_stale_approvals_and_queue()
+    healed_wave = bool(heal_rep.get("healed_wave"))
+    if healed_wave:
+        q_healed = load_buy_queue() or {}
+        now_h = int(time.time())
+        last_notif = int(q_healed.get("last_expired_wave_notified_at") or 0)
+        if not last_notif or (now_h - last_notif) >= 900:
+            live_h = collect_live_state(include_network=True, now_ts=now_h)
+            cls_h = classify_action_state(live_h)
+            st_key = "swaps-upgrading-v2" if cls_h["swaps_upgrading_v2"] else "stale-wave"
+            w_info = heal_rep.get("wave_info") or {}
+            stuck_s = format_countdown(w_info.get("stuck_for_s"))
+            head_msg = (
+                f"⚠️ Wave #{w_info.get('waves_staged', 0)} approval expired {stuck_s} ago (0 funds spent) — queue unstuck.\n"
+                + (
+                    "• POASwap Swap v1 is paused while Swap v2 is live (`v2_write_ok`). Stop queue or wait for Swap v2 update."
+                    if cls_h["swaps_upgrading_v2"]
+                    else "• Choose below to re-stage a fresh wave, skip AFK sellers, post an RFQ, or stop the queue:"
+                )
+            )
+            msg_h, rows_h = render_state_buttons(st_key, text=head_msg, live=live_h)
+            send_inline(msg_h, rows_h)
+            q_healed["last_expired_wave_notified_at"] = now_h
+            save_buy_queue(q_healed)
+            return {
+                "checked": 0,
+                "receipt_ready": 0,
+                "voided": 0,
+                "healed": heal_rep,
+                "stale_wave_notified": True,
+                "swaps_upgrading_v2": bool(cls_h["swaps_upgrading_v2"]),
+            }
 
     takes = list_sc_takes()
     if not takes:
         q_doc = load_buy_queue()
         if q_doc and q_doc.get("active"):
             wres = maybe_prompt_next_buy_wave(completed_delta=0, notify=True, force_stage=False)
-            return {"checked": 0, "receipt_ready": 0, "voided": 0, "wave_queue": wres}
-        return {"checked": 0, "receipt_ready": 0, "voided": 0}
+            out_empty: Dict[str, Any] = {"checked": 0, "receipt_ready": 0, "voided": 0, "wave_queue": wres}
+            if heal_rep.get("healed"):
+                out_empty["healed"] = heal_rep
+            return out_empty
+        return {"checked": 0, "receipt_ready": 0, "voided": 0, **({"healed": heal_rep} if heal_rep.get("healed") else {})}
     checked = 0
     newly_ready: List[Dict[str, Any]] = []
     voided = 0
