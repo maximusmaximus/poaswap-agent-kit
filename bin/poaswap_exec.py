@@ -145,9 +145,12 @@ def preflight_write_safety(
             if sw_code == "v1_off" or sw_state == "upgrading":
                 c_hl, hl = rest_get("/health")
                 hl_sw = (hl or {}).get("swaps") if (c_hl == 200 and isinstance(hl, dict)) else {}
+                hl_reason = str((hl_sw or {}).get("reason") or "").strip()
                 v2_ok = bool((sw or {}).get("v2_write_ok") or (hl_sw or {}).get("v2_write_ok"))
                 diag["v2_write_ok"] = v2_ok
                 diag["v2_take_ok"] = bool((sw or {}).get("v2_take_ok") or (hl_sw or {}).get("v2_take_ok"))
+                if hl_reason:
+                    diag["health_reason"] = hl_reason
                 since_pt = str(((sw or {}).get("since") or {}).get("pt") or "")
                 since_s = f" since {since_pt}" if since_pt else ""
                 if v2_ok and allow_v2:
@@ -156,6 +159,12 @@ def preflight_write_safety(
                     return (
                         False,
                         f"SWAPS_UPGRADING_V2: Swap v1 is paused (v1_off{since_s}) while Swap v2 is live (v2_write_ok: true). 0 funds spent — migrate to Swap v2 before placing new swaps.",
+                        diag,
+                    )
+                elif hl_reason and hl_reason.lower() != str(reason).strip().lower():
+                    return (
+                        False,
+                        f"SWAPS_TEMPORARY_PAUSE: {hl_reason} (Swap v2 write probe paused — retry in a few minutes; 0 funds spent).",
                         diag,
                     )
                 else:

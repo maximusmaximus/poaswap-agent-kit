@@ -593,6 +593,38 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertEqual(mod._describe_action(cb)["short"], "Staging Selected Offer")
         self.assertTrue(mod._describe_action(cb)["mutating"])
 
+    def test_preflight_surfaces_health_reason_during_stale_write_pause(self):
+        def _fake_rest(path, params=None):
+            if path == "/swaps/status":
+                return 200, {
+                    "available": False,
+                    "status": "paused",
+                    "code": "v1_off",
+                    "state": "upgrading",
+                    "reason": "Swaps paused while POASwap moves to Swap v2.",
+                    "v2_write_ok": False,
+                    "v2_take_ok": False,
+                }
+            if path == "/health":
+                return 200, {
+                    "swaps": {
+                        "state": "paused",
+                        "available": False,
+                        "reason": "POAScan: order write status stale.",
+                        "v2_write_ok": False,
+                        "v2_take_ok": False,
+                    }
+                }
+            return 404, {}
+
+        with mock.patch.object(poaswap_exec, "rest_get", side_effect=_fake_rest):
+            ok, msg, diag = poaswap_exec.preflight_write_safety(require_swaps_live=True, allow_v2=True)
+        self.assertFalse(ok)
+        self.assertTrue(msg.startswith("SWAPS_TEMPORARY_PAUSE:"))
+        self.assertIn("POAScan: order write status stale.", msg)
+        self.assertNotIn("moves to Swap v2", msg)
+        self.assertEqual(diag["health_reason"], "POAScan: order write status stale.")
+
 
 if __name__ == "__main__":
     unittest.main()
