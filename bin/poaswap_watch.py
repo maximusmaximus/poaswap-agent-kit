@@ -429,12 +429,32 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
             if st2 == "fill_submitted" and not t.get("v2_filled_notified"):
                 t["v2_filled_notified"] = True
                 save_sc_take(t)
+                dest_alias = str(t.get("taker_wallet") or "?")
+                dest_addr = str(t.get("taker_address") or "")
+                dest_lbl = f"{dest_alias} ({short_id(dest_addr, 6, 4)})" if dest_addr else dest_alias
+                fill_id = str(t.get("fill_txid") or "")
+                sol_ref = str(t.get("ref") or "")
+                live_bal_line = ""
+                if dest_addr:
+                    try:
+                        c_ac, ac_d, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/account/{dest_addr}", timeout=6.0)
+                        if c_ac == 200 and isinstance(ac_d, dict) and ac_d.get("spendable") is not None:
+                            live_bal_line = f"\n• Live Balance ({dest_alias}): {format_poa_human(ac_d['spendable'])} POA"
+                    except Exception:
+                        pass
+                tx_lines = ""
+                if fill_id:
+                    tx_lines += f"\n• PoA TX: {short_id(fill_id, 6, 4)} · https://poascan.io/tx/{fill_id}"
+                if sol_ref and str(t.get("chain") or "solana").lower() == "solana":
+                    tx_lines += f"\n• SOL TX: {short_id(sol_ref, 6, 4)} · https://solscan.io/tx/{sol_ref}"
                 send_preset(
                     "live-status",
                     text=(
-                        f"✅ Swap v2 Fill Submitted ({short_id(oid, 6, 4)})\n"
-                        f"• {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — attested release in progress!\n"
-                        f"• Escrow releases automatically once network attesters finalize."
+                        f"✅ Swap v2 Fill Complete ({short_id(oid, 6, 4)})\n"
+                        f"• Received: +{format_poa_human(t.get('taker_receives_poa'))} POA net ({t.get('want_amount')} {t.get('asset')})\n"
+                        f"• Sent To: {dest_lbl}"
+                        f"{live_bal_line}"
+                        f"{tx_lines}"
                     ),
                 )
             elif st2 == "voided" and not t.get("voided_notified"):

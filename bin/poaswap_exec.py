@@ -2147,19 +2147,42 @@ def render_sc_takes_progress_card(
     q_active = buy_queue if (isinstance(buy_queue, dict) and buy_queue.get("active")) else None
     active = [t for t in takes if t.get("stage") in ACTIVE_TAKE_STAGES]
     ready = [t for t in active if t.get("stage") == "receipt_ready"]
-    recent_done = [
-        t for t in takes
-        if t.get("stage") in ("fill_submitted", "voided") and (now_s - int(t.get("updated_at") or 0)) <= 3600
-    ]
+    recent_done = sorted(
+        [
+            t for t in takes
+            if t.get("stage") in ("fill_submitted", "voided") and (now_s - int(t.get("updated_at") or 0)) <= 86400
+        ],
+        key=lambda r: int(r.get("updated_at") or r.get("created_at") or 0),
+        reverse=True,
+    )
     ts_str = time.strftime("%H:%M:%S", time.localtime(now_s))
 
     if not active:
-        filled_n = sum(1 for t in recent_done if t.get("stage") == "fill_submitted")
+        filled_list = [t for t in recent_done if t.get("stage") == "fill_submitted"]
+        filled_n = len(filled_list)
         void_n = sum(1 for t in recent_done if t.get("stage") == "voided")
-        lines = [f"✅ Live POA Buy Progress — No Active Waits ({filled_n} filled · {void_n} expired)"]
+        lines = [f"✅ Live POA Buy Progress — No Active Waits ({filled_n} filled · {void_n} expired in 24h)"]
+        if filled_list:
+            from decimal import Decimal
+            net_tot = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in filled_list)
+            sol_tot = sum(Decimal(str(t.get("want_amount") or "0")) for t in filled_list if str(t.get("asset") or "SOL").upper() == "SOL")
+            sol_part = f" ({format_asset_human(sol_tot)} SOL)" if sol_tot > 0 else ""
+            lines.append(f"• Total Received (24h): +{format_poa_human(str(net_tot))} POA net{sol_part}")
         for t in recent_done[:4]:
-            ic = "✅" if t.get("stage") == "fill_submitted" else "🚫"
-            lines.append(f"{ic} {short_id(t['offer_id'], 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — {t.get('stage')}")
+            is_fill = t.get("stage") == "fill_submitted"
+            ic = "✅" if is_fill else "🚫"
+            dest_a = str(t.get("taker_wallet") or "?")
+            dest_ad = str(t.get("taker_address") or "")
+            dest_s = f"{dest_a} ({short_id(dest_ad, 6, 4)})" if dest_ad else dest_a
+            if is_fill:
+                line_r = f"{ic} {short_id(t['offer_id'], 6, 4)}: +{format_poa_human(t.get('taker_receives_poa'))} POA -> {dest_s} ({t.get('want_amount')} {t.get('asset')})"
+            else:
+                line_r = f"{ic} {short_id(t['offer_id'], 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — voided"
+            if is_fill and t.get("fill_txid"):
+                line_r += f"\n   · PoA TX: {short_id(t['fill_txid'], 6, 4)} · https://poascan.io/tx/{t['fill_txid']}"
+            if is_fill and t.get("ref") and str(t.get("chain") or "solana").lower() == "solana":
+                line_r += f"\n   · SOL TX: {short_id(t['ref'], 6, 4)} · https://solscan.io/tx/{t['ref']}"
+            lines.append(line_r)
         if q_active:
             bar = format_progress_bar(int(q_active.get("completed_fills") or 0), int(q_active.get("target_fills") or 1))
             lines.append(f"• Wave Queue: {bar} (auto-stages next wave)")

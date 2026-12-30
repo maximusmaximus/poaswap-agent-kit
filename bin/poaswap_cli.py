@@ -544,6 +544,7 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
     h_items = sorted(hidx["accounts"].items())
     rows: List[Dict[str, Any]] = []
     total_eff = 0
+    total_live = 0
     total_vesting = 0
     seen_addrs = set()
 
@@ -564,9 +565,19 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
         for a, info, fut in sc_futs:
             st = fut.result()
             eff_m = int(st.get("effective_spendable_micros") or 0)
+            live_m = int(st["live_spendable_micros"]) if st.get("live_spendable_micros") is not None else eff_m
             seen_addrs.add(info["address"])
             total_eff += eff_m
-            rows.append({"alias": a, "kind": "self-custody", "is_default": idx.get("default") == a, "address": info["address"], "spendable_poa": st.get("effective_spendable_poa", "0.000000")})
+            total_live += live_m
+            rows.append({
+                "alias": a,
+                "kind": "self-custody",
+                "is_default": idx.get("default") == a,
+                "address": info["address"],
+                "spendable_poa": format_micros_to_poa(live_m),
+                "checkpointed_poa": st.get("effective_spendable_poa", "0.000000"),
+                "balance_source": st.get("balance_source") or "checkpoint",
+            })
         for a, info, fut in h_futs:
             res = fut.result()
             d = res.get("data") if res.get("ok") else {}
@@ -580,9 +591,49 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
                 sp_m, lk_m = 0, 0
             if addr not in seen_addrs:
                 total_eff += sp_m
+                total_live += sp_m
             total_vesting += lk_m
             rows.append({"alias": a, "kind": "hosted", "is_default": hidx.get("default") == a, "address": addr, "spendable_poa": format_micros_to_poa(sp_m), "locked_poa": format_micros_to_poa(lk_m), "chains": d.get("chains") or {}})
         _, sw = f_sw.result()
+
+    # Load recent completed Swap fills (last 24h) so balance cards always show traded POA, dest account & tx links
+    recent_fills_summary: Dict[str, Any] = {"count": 0, "total_net_poa": "0", "total_gross_poa": "0", "total_sol": "0", "latest": None}
+    try:
+        from decimal import Decimal
+        import poaswap_exec as _pse
+
+        now_s = int(time.time())
+        filled_rows = [
+            t for t in _pse.list_sc_takes()
+            if str(t.get("stage") or "") == "fill_submitted"
+            and (now_s - int(t.get("updated_at") or t.get("created_at") or 0)) <= 86400
+        ]
+        filled_rows.sort(key=lambda t: int(t.get("updated_at") or t.get("created_at") or 0), reverse=True)
+        if filled_rows:
+            net_sum = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in filled_rows)
+            gross_sum = sum(Decimal(str(t.get("poa_amount") or "0")) for t in filled_rows)
+            sol_sum = sum(Decimal(str(t.get("want_amount") or "0")) for t in filled_rows if str(t.get("asset") or "SOL").upper() == "SOL")
+            last_t = filled_rows[0]
+            recent_fills_summary = {
+                "count": len(filled_rows),
+                "total_net_poa": format_poa_human(str(net_sum)),
+                "total_gross_poa": format_poa_human(str(gross_sum)),
+                "total_sol": format_asset_human(sol_sum),
+                "latest": {
+                    "offer_id": str(last_t.get("offer_id") or ""),
+                    "taker_wallet": str(last_t.get("taker_wallet") or ""),
+                    "taker_address": str(last_t.get("taker_address") or ""),
+                    "taker_receives_poa": format_poa_human(last_t.get("taker_receives_poa")),
+                    "want_amount": str(last_t.get("want_amount") or ""),
+                    "asset": str(last_t.get("asset") or "SOL"),
+                    "fill_txid": str(last_t.get("fill_txid") or ""),
+                    "sol_ref": str(last_t.get("ref") or ""),
+                    "poascan_url": f"https://poascan.io/tx/{last_t['fill_txid']}" if last_t.get("fill_txid") else "",
+                    "solscan_url": f"https://solscan.io/tx/{last_t['ref']}" if last_t.get("ref") else "",
+                },
+            }
+    except Exception:
+        pass
 
     q = load_watch_queue()
     # Include exclusive agent Solana/EVM crypto wallets if present
@@ -609,7 +660,11 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
 
     if args.card:
         lines = [f"🪙 POA & Agent Wallet Balances ({len(rows)} POA · {len(crypto_summary)} Crypto)"]
-        lines.append(f"• POA Spendable: {format_poa_human(format_micros_to_poa(total_eff))} POA")
+        lines.append(f"• POA Spendable (Live): {format_poa_human(format_micros_to_poa(total_live))} POA")
+        if abs(total_live - total_eff) > 1_000_000:
+            diff_m = total_live - total_eff
+            sign = "+" if diff_m >= 0 else ""
+            lines.append(f"• Checkpointed: {format_poa_human(format_micros_to_poa(total_eff))} POA ({sign}{format_poa_human(format_micros_to_poa(diff_m))} live delta awaiting checkpoint)")
         if total_vesting > 0:
             lines.append(f"• Vesting Locked: {format_poa_human(format_micros_to_poa(total_vesting))} POA")
         mkt = (sw or {}).get("market") if isinstance(sw, dict) and isinstance(sw.get("market"), dict) else {}
@@ -621,9 +676,27 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
         age_m = cp.get("checkpoint_age_min")
         if age_m is not None and float(age_m) >= 40.0:
             lines.append(f"• Checkpoint lag: {int(round(float(age_m)))}m")
+        if recent_fills_summary.get("count"):
+            lt = recent_fills_summary["latest"] or {}
+            dest_s = f"{lt.get('taker_wallet')} ({short_id(lt.get('taker_address', ''), 6, 4)})" if lt.get("taker_address") else str(lt.get("taker_wallet") or "?")
+            lines.append(f"\nRecent Swap Fills (24h · {recent_fills_summary['count']} fill(s)):")
+            sol_part = f" · {recent_fills_summary['total_sol']} SOL" if float(recent_fills_summary.get("total_sol") or 0) > 0 else ""
+            lines.append(f"• Total Received: +{recent_fills_summary['total_net_poa']} POA net ({recent_fills_summary['total_gross_poa']} gross{sol_part})")
+            lines.append(f"• Last Fill -> {dest_s}: +{lt.get('taker_receives_poa')} POA ({lt.get('want_amount')} {lt.get('asset')})")
+            if lt.get("poascan_url"):
+                lines.append(f"  · PoA TX: {short_id(lt['fill_txid'], 6, 4)} · {lt['poascan_url']}")
+            if lt.get("solscan_url"):
+                lines.append(f"  · Pay TX: {short_id(lt['sol_ref'], 6, 4)} · {lt['solscan_url']}")
         if crypto_summary:
+            def _cw_rank(cw: Dict[str, Any]) -> Tuple[int, int, str]:
+                b = cw.get("balances") or {}
+                lam = int(b.get("lamports") or 0)
+                wei = int(((b.get("networks") or {}).get("base") or {}).get("wei") or 0)
+                funded = 0 if (lam > 0 or wei > 0) else 1
+                is_def = 0 if cw.get("is_default") else 1
+                return (funded, is_def, str(cw.get("alias") or ""))
             lines.append("\nExclusive Agent Crypto Wallets:")
-            for cw in crypto_summary[:6]:
+            for cw in sorted(crypto_summary, key=_cw_rank)[:6]:
                 star = " ★" if cw["is_default"] else ""
                 b = cw.get("balances") or {}
                 if cw.get("chain") == "solana":
@@ -640,7 +713,7 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
             lines.append("• Vault empty — tap 🔑 Keys & Venice to generate or pull local Pi wallets.")
         print("\n".join(lines))
         return 0
-    print(json.dumps({"ok": True, "total_spendable_poa": format_micros_to_poa(total_eff), "total_vesting_locked_poa": format_micros_to_poa(total_vesting), "wallets": rows, "crypto_wallets": crypto_summary}, indent=2))
+    print(json.dumps({"ok": True, "total_live_spendable_poa": format_micros_to_poa(total_live), "total_spendable_poa": format_micros_to_poa(total_live), "total_checkpointed_poa": format_micros_to_poa(total_eff), "total_vesting_locked_poa": format_micros_to_poa(total_vesting), "recent_fills": recent_fills_summary, "wallets": rows, "crypto_wallets": crypto_summary}, indent=2))
     return 0
 
 

@@ -766,6 +766,153 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
             self.assertEqual(rc_t, 2)
             self.assertEqual(json.loads(buf_typo.getvalue())["did_you_mean"], oid_ok)
 
+    def test_live_account_balance_portfolio_and_tx_links(self):
+        import argparse
+        import contextlib
+        import io
+        import poaswap_cli
+        import poaswap_keys
+        import poaswap_wallet
+        import poaswap_watch
+
+        addr = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+        fill_id = "86769d3451190f24f8162149984b965de4fbcecedd682d8eab485faa85639484"
+        sol_sig = "5LgTN1NQ5JAvm4SYdGf1wT2VgW6ruJjvPsuvpEP3UTpTteimDA5Y2WfciJwd9GzcJWpxr7ibCRzyxwKSHJ248NqH"
+        oid = "19b463741527" + "a" * 52
+        oid_void = "5810ed160bee" + "b" * 52
+        now_s = int(time.time())
+
+        def _fake_get(url, timeout=10):
+            if "/api/explorer/address/" in url:
+                return 200, {"address": addr, "balance": "9175.005000", "next_nonce": 82, "txs": []}, {}
+            if "/api/account/" in url:
+                return 200, {"balance": "299979175.005000", "spendable": "299979175.005000", "locked": "0.000000", "next_nonce": 83}, {}
+            return 404, {}, {}
+
+        with mock.patch.object(poaswap_keys, "http_get_json_with_headers", side_effect=_fake_get):
+            st = poaswap_keys.fetch_address_state(addr, include_checkpoint_health=False)
+        self.assertTrue(st["ok"])
+        self.assertEqual(st["checkpointed_poa"], "9175.005000")
+        self.assertEqual(st["effective_spendable_poa"], "9175.005000")
+        self.assertEqual(st["live_spendable_poa"], "299979175.005000")
+        self.assertEqual(st["balance_source"], "live")
+
+        def _fake_get_only_live(url, timeout=10):
+            if "/api/account/" in url:
+                return 200, {"balance": "299979175.005000", "spendable": "299979175.005000", "locked": "0.000000", "next_nonce": 83}, {}
+            return 503, {"error": "busy"}, {}
+
+        with mock.patch.object(poaswap_keys, "http_get_json_with_headers", side_effect=_fake_get_only_live):
+            st2 = poaswap_keys.fetch_address_state(addr, include_checkpoint_health=False)
+        self.assertTrue(st2["ok"])
+        self.assertEqual(st2["balance_source"], "live_account_only")
+        self.assertEqual(st2["live_spendable_poa"], "299979175.005000")
+
+        fake_takes = [
+            {
+                "offer_id": oid,
+                "stage": "fill_submitted",
+                "taker_wallet": "k01",
+                "taker_address": addr,
+                "poa_amount": "36000000.000000",
+                "taker_receives_poa": "35640000.000000",
+                "want_amount": "0.0792",
+                "asset": "SOL",
+                "chain": "solana",
+                "fill_txid": fill_id,
+                "ref": sol_sig,
+                "updated_at": now_s - 3600,
+            },
+            {
+                "offer_id": oid_void,
+                "stage": "voided",
+                "taker_wallet": "k01",
+                "taker_address": addr,
+                "poa_amount": "35000000.000000",
+                "taker_receives_poa": "34650000.000000",
+                "want_amount": "0.077",
+                "asset": "SOL",
+                "chain": "solana",
+                "updated_at": now_s - 1800,
+            },
+        ]
+        cw_map = {
+            f"sol-0{i}": {"alias": f"sol-0{i}", "label": f"SOL 0{i}", "chain": "solana", "address": f"EmptySol{i:02d}11111111111111111111111"}
+            for i in range(1, 7)
+        }
+        cw_map["sol-main"] = {"alias": "sol-main", "label": "SOL Main", "chain": "solana", "address": "1xFxjDVjPkasHvxaecLkSFpvimcb92eDDGKvvek9bvW"}
+
+        def _fake_sol_bal(a):
+            if "1xFxj" in a:
+                return {"ok": True, "lamports": 375_573_331, "sol": "0.375573331", "usdc": "0"}
+            return {"ok": True, "lamports": 0, "sol": "0", "usdc": "0"}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(poaswap_cli, "_load_index", return_value={"default": "k01", "wallets": {"k01": {"address": addr}}}),
+            mock.patch.object(poaswap_cli, "_load_hosted_index", return_value={"default": None, "accounts": {}}),
+            mock.patch.object(poaswap_cli, "inspect_checkpoint_health", return_value={"checkpoint_age_min": 67}),
+            mock.patch.object(poaswap_cli, "fetch_address_state", return_value=st),
+            mock.patch.object(poaswap_cli, "rest_get", return_value=(200, {"market": {"best_ask": {"per_1m_poa": 0.0022, "asset": "SOL"}}})),
+            mock.patch.object(poaswap_cli, "load_watch_queue", return_value={"swaps": {}, "items": {}, "jobs": {}}),
+            mock.patch.object(poaswap_exec, "list_sc_takes", return_value=fake_takes),
+            mock.patch.object(poaswap_wallet, "load_crypto_index", return_value={"defaults": {"solana": "sol-01"}, "wallets": cw_map}),
+            mock.patch.object(poaswap_wallet, "fetch_sol_balances", side_effect=_fake_sol_bal),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc_p = poaswap_cli.cmd_portfolio(argparse.Namespace(card=True))
+        self.assertEqual(rc_p, 0)
+        card = buf.getvalue()
+        self.assertIn("POA Spendable (Live):", card)
+        self.assertIn("299,979,175", card)
+        self.assertIn("Checkpointed:", card)
+        self.assertIn("Recent Swap Fills (24h · 1 fill(s))", card)
+        self.assertIn("k01 (poa1FC", card)
+        self.assertIn(f"https://poascan.io/tx/{fill_id}", card)
+        self.assertIn(f"https://solscan.io/tx/{sol_sig}", card)
+        self.assertIn("SOL Main", card)
+        self.assertLess(card.index("SOL Main"), card.index("SOL 02"))
+
+        prog_txt, _, has_active = poaswap_exec.render_sc_takes_progress_card(fake_takes, now_ts=now_s)
+        self.assertFalse(has_active)
+        self.assertIn("1 filled · 1 expired in 24h", prog_txt)
+        self.assertIn("Total Received (24h): +35,640,000 POA net", prog_txt)
+        self.assertIn(f"https://poascan.io/tx/{fill_id}", prog_txt)
+        self.assertIn(f"https://solscan.io/tx/{sol_sig}", prog_txt)
+        self.assertNotIn("+34,650,000 POA", prog_txt)
+        self.assertIn("voided", prog_txt)
+
+        v2_take = {
+            "offer_id": oid,
+            "stage": "v2_landed",
+            "taker_wallet": "k01",
+            "taker_address": addr,
+            "taker_receives_poa": "35640000.000000",
+            "want_amount": "0.0792",
+            "asset": "SOL",
+            "chain": "solana",
+            "fill_txid": fill_id,
+            "ref": sol_sig,
+        }
+        sent = []
+        with (
+            mock.patch.object(poaswap_exec, "list_sc_takes", return_value=[v2_take]),
+            mock.patch.object(poaswap_exec, "poll_sc_take_v2", return_value={"status": "fill_submitted", "fill_txid": fill_id, "take": v2_take}),
+            mock.patch.object(poaswap_exec, "save_sc_take"),
+            mock.patch.object(poaswap_watch, "http_request_json", return_value=(200, {"spendable": "299979175.005000"}, {})),
+            mock.patch.object(poaswap_watch, "send_preset", side_effect=lambda p, text="": sent.append((p, text)) or {"ok": True}),
+            mock.patch.object(poaswap_watch, "heal_stale_approvals_and_queue", return_value={"healed": False}),
+            mock.patch.object(poaswap_exec, "load_buy_queue", return_value={}),
+        ):
+            poaswap_watch.process_sc_takes({"swaps": {}})
+        self.assertEqual(len(sent), 1)
+        alert_txt = sent[0][1]
+        self.assertIn("Swap v2 Fill Complete", alert_txt)
+        self.assertIn("k01 (poa1FC", alert_txt)
+        self.assertIn("299,979,175", alert_txt)
+        self.assertIn(f"https://poascan.io/tx/{fill_id}", alert_txt)
+        self.assertIn(f"https://solscan.io/tx/{sol_sig}", alert_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

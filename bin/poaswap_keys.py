@@ -439,16 +439,42 @@ def fetch_address_state(
 ) -> Dict[str, Any]:
     validate_poa_address(address)
     if include_checkpoint_health and cp_health_override is None:
-        with ThreadPoolExecutor(max_workers=2) as ex:
+        with ThreadPoolExecutor(max_workers=3) as ex:
             f_cp = ex.submit(inspect_checkpoint_health, state_dir=state_dir)
             f_ad = ex.submit(http_get_json_with_headers, f"{MINEPOA_BASE}/api/explorer/address/{address}", 10)
+            f_ac = ex.submit(http_get_json_with_headers, f"{MINEPOA_BASE}/api/account/{address}", 8)
             cp_health = f_cp.result()
             code, data, _ = f_ad.result()
+            c_acc, acc_data, _ = f_ac.result()
     else:
         cp_health = cp_health_override
-        code, data, _ = http_get_json_with_headers(f"{MINEPOA_BASE}/api/explorer/address/{address}", timeout=10)
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_ad = ex.submit(http_get_json_with_headers, f"{MINEPOA_BASE}/api/explorer/address/{address}", 10)
+            f_ac = ex.submit(http_get_json_with_headers, f"{MINEPOA_BASE}/api/account/{address}", 8)
+            code, data, _ = f_ad.result()
+            c_acc, acc_data, _ = f_ac.result()
 
     if code != 200 or not isinstance(data, dict):
+        if c_acc == 200 and isinstance(acc_data, dict):
+            live_sp_s = str(acc_data.get("spendable") or acc_data.get("balance") or "0.000000")
+            try:
+                live_sp_m = parse_poa_to_micros(live_sp_s, allow_zero=True)
+            except Exception:
+                live_sp_m = 0
+            return {
+                "ok": True,
+                "address": address,
+                "joined": True,
+                "next_nonce": acc_data.get("next_nonce"),
+                "checkpointed_poa": "0.000000",
+                "effective_spendable_poa": format_micros_to_poa(live_sp_m),
+                "effective_spendable_micros": live_sp_m,
+                "live_spendable_poa": format_micros_to_poa(live_sp_m),
+                "live_spendable_micros": live_sp_m,
+                "live_balance_poa": str(acc_data.get("balance") or format_micros_to_poa(live_sp_m)),
+                "live_locked_poa": str(acc_data.get("locked") or "0.000000"),
+                "balance_source": "live_account_only",
+            }
         return {
             "ok": False,
             "address": address,
@@ -479,6 +505,20 @@ def fetch_address_state(
         "raw_txs": data.get("txs") or [],
         **bal,
     }
+    if c_acc == 200 and isinstance(acc_data, dict):
+        try:
+            live_sp_m = parse_poa_to_micros(str(acc_data.get("spendable") or acc_data.get("balance") or "0"), allow_zero=True)
+            live_lk_m = parse_poa_to_micros(str(acc_data.get("locked") or "0"), allow_zero=True)
+            out["live_spendable_micros"] = live_sp_m
+            out["live_spendable_poa"] = format_micros_to_poa(live_sp_m)
+            out["live_balance_poa"] = str(acc_data.get("balance") or format_micros_to_poa(live_sp_m))
+            out["live_locked_poa"] = format_micros_to_poa(live_lk_m)
+            out["live_next_nonce"] = acc_data.get("next_nonce")
+            out["balance_source"] = "live"
+            if acc_data.get("next_nonce") is not None and out.get("next_nonce") is None:
+                out["next_nonce"] = acc_data.get("next_nonce")
+        except Exception:
+            pass
     if cp_health is not None:
         out["checkpoint_health"] = cp_health
     return out
