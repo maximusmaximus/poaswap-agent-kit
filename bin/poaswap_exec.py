@@ -3026,6 +3026,107 @@ def poll_sc_take_receipt(rec: Dict[str, Any], *, min_interval_s: int = 10) -> Di
     return {"status": "awaiting_receipt", "http_status": code, "take": rec}
 
 
+def _next_v2_fill_nonce(
+    taker_address: str,
+    existing_takes: List[Dict[str, Any]],
+    resolved_nonce: int,
+) -> int:
+    """Reserve a strictly monotonic nonce above any active in-flight Swap v2 take for `taker_address`."""
+    inflight = [
+        int(t.get("fill_nonce") or 0)
+        for t in (existing_takes or [])
+        if isinstance(t, dict)
+        and str(t.get("taker_address") or "") == str(taker_address or "")
+        and int(t.get("swap_version") or 1) == 2
+        and str(t.get("stage") or "") in ("v2_reserved", "v2_broadcast", "v2_landed")
+        and int(t.get("fill_nonce") or 0) > 0
+    ]
+    base_n = max(1, int(resolved_nonce or 1))
+    return max(base_n, max(inflight) + 1) if inflight else base_n
+
+
+def resign_sc_take_v2(rec: Dict[str, Any], *, dry_run: bool = False) -> Dict[str, Any]:
+    """
+    Re-sign and re-POST a fresh `swap-fill` v2 envelope for an ALREADY-LANDED Swap v2 payment
+    (e.g. after a `bad_nonce` collision) WITHOUT broadcasting any new SOL/ETH payment.
+    """
+    oid = str(rec.get("offer_id") or "").lower()
+    ref = str(rec.get("ref") or "").strip()
+    chain = str(rec.get("chain") or "solana").lower()
+    if not oid or not ref:
+        return {"ok": False, "code": "BAD_TAKE_RECORD", "error": "Take record missing offer_id or ref."}
+
+    raw_b64 = str(rec.get("raw_b64") or "").strip()
+    if not raw_b64 and chain == "solana":
+        from poaswap_wallet import sol_rpc
+        tx_res = sol_rpc("getTransaction", [ref, {"encoding": "base64", "maxSupportedTransactionVersion": 0, "commitment": "finalized"}])
+        tx_pair = (tx_res or {}).get("transaction") if isinstance(tx_res, dict) else None
+        if isinstance(tx_pair, list) and tx_pair and tx_pair[0]:
+            raw_b64 = str(tx_pair[0])
+    if not raw_b64:
+        return {"ok": False, "code": "RAW_PAYMENT_UNAVAILABLE", "error": f"Could not load finalized raw payment bytes for {short_id(oid)}."}
+
+    _, wallet = load_wallet(rec.get("taker_wallet"))
+    cid = str(rec.get("chain_id") or _fetch_minepoa_chain_id())
+    n_res, _, parents = resolve_tx_params(wallet["address"])
+    others = [t for t in list_sc_takes() if str(t.get("offer_id") or "").lower() != oid]
+    use_nonce = _next_v2_fill_nonce(wallet["address"], others, n_res)
+    signed_fill_v2, fill_id = sign_swap_fill_v2_tx(
+        wallet["privkey"],
+        offer_id=oid,
+        chain=chain,
+        ref=ref,
+        raw_b64=raw_b64,
+        nonce=use_nonce,
+        ts=int(time.time()),
+        parents=list(parents or []),
+        chain_id=cid,
+    )
+    if dry_run:
+        return {"ok": True, "dry_run": True, "offer_id": oid, "nonce": use_nonce, "fill_txid": fill_id}
+
+    c_post, r_post, _ = http_request_json("POST", f"{MINEPOA_BASE}/api/swap-v2-intent", body={"fill": signed_fill_v2}, timeout=16.0)
+    if c_post not in (200, 201) or not isinstance(r_post, dict) or not r_post.get("ok"):
+        err_m = str((r_post or {}).get("error") or (r_post or {}).get("code") or r_post) if isinstance(r_post, dict) else str(r_post)
+        return {"ok": False, "code": "RESIGN_FAILED", "http_status": c_post, "offer_id": oid, "error": redact_secrets(err_m[:220])}
+
+    now_s = int(time.time())
+    rec["fill_txid"] = str(r_post.get("fill") or r_post.get("fill_txid") or fill_id)
+    rec["fill_nonce"] = use_nonce
+    rec["raw_b64"] = raw_b64
+    rec["fill_error"] = None
+    rec["fill_error_kind"] = None
+    rec["updated_at"] = now_s
+    save_sc_take(rec)
+    return {"ok": True, "offer_id": oid, "ref": ref, "nonce": use_nonce, "fill_txid": rec["fill_txid"], "state": str(r_post.get("state") or "landed")}
+
+
+def cmd_sc_v2_resign(args: argparse.Namespace) -> int:
+    """Re-sign stuck `v2_landed` Swap v2 fills with fresh nonces (0 extra SOL/ETH spent)."""
+    offer_f = (getattr(args, "offer", None) or "").strip().lower() or None
+    all_stuck = bool(getattr(args, "all_stuck", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+    now_s = int(time.time())
+    targets: List[Dict[str, Any]] = []
+    for t in list_sc_takes():
+        if int(t.get("swap_version") or 1) != 2:
+            continue
+        if offer_f:
+            if str(t.get("offer_id") or "").lower().startswith(offer_f):
+                targets.append(t)
+        elif all_stuck and str(t.get("stage") or "") == "v2_landed":
+            pr = poll_sc_take_v2(t, min_interval_s=0)
+            if pr.get("status") == "v2_resign_needed" or (now_s - int(t.get("created_at") or now_s) >= 180):
+                targets.append(t)
+    if not targets:
+        print(json.dumps({"ok": True, "resigned": 0, "results": [], "note": "No stuck v2_landed takes need re-signing."}, indent=2))
+        return 0
+    out_rows = [resign_sc_take_v2(t, dry_run=dry_run) for t in targets]
+    ok_cnt = sum(1 for r in out_rows if r.get("ok"))
+    print(json.dumps({"ok": ok_cnt == len(out_rows), "dry_run": dry_run, "resigned": ok_cnt, "total": len(out_rows), "results": out_rows}, indent=2))
+    return 0 if ok_cnt == len(out_rows) else 2
+
+
 def poll_sc_take_v2(rec: Dict[str, Any], *, min_interval_s: int = 15) -> Dict[str, Any]:
     """
     Poll `GET https://minepoa.com/api/swap-v2-intents/<offer_id>` for a Swap v2 self-custody take.
@@ -3084,6 +3185,16 @@ def poll_sc_take_v2(rec: Dict[str, Any], *, min_interval_s: int = 15) -> Dict[st
     rec["stage"] = new_stage
     rec["broadcast"] = st_raw in ("broadcast", "landed")
     save_sc_take(rec)
+
+    # Detect silent bad_nonce drop: payment landed >= 180s ago, /swap-v2-intents has no `fill`, and /api/receipt returns 404.
+    if new_stage == "v2_landed" and rec.get("fill_txid") and (now_s - int(rec.get("created_at") or now_s) >= 180):
+        c_rc, _, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/receipt/{rec['fill_txid']}", timeout=8.0)
+        if c_rc == 404:
+            return {
+                "status": "v2_resign_needed",
+                "error": "v2 payment landed without fill receipt (likely nonce collision — run sc-v2-resign; 0 extra SOL).",
+                "take": rec,
+            }
     return {"status": new_stage, "take": rec}
 
 
@@ -3856,14 +3967,16 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
 
         if is_v2_offer:
             if poa_nonce_base is None:
-                poa_nonce_base, poa_ts_base, poa_parents_base = resolve_tx_params(wallet["address"])
+                raw_n_base, poa_ts_base, poa_parents_base = resolve_tx_params(wallet["address"])
+                poa_nonce_base = _next_v2_fill_nonce(wallet["address"], existing_takes, raw_n_base)
+            use_n_v2 = int(poa_nonce_base) + i
             signed_fill_v2, fill_txid_local = sign_swap_fill_v2_tx(
                 wallet["privkey"],
                 offer_id=oid,
                 chain=pay_chain,
                 ref=ref_sig,
                 raw_b64=raw_b64_v2,
-                nonce=int(poa_nonce_base) + i,
+                nonce=use_n_v2,
                 ts=int(time.time()),
                 parents=list(poa_parents_base or []),
                 chain_id=cid,
@@ -3871,14 +3984,15 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             c_reg, reg_resp, reg_attempts = _post_swap_v2_intent_with_retries(signed_fill_v2, max_attempts=3)
             # One clean bad_nonce heal if server tells us next_nonce
             if c_reg in (400, 409) and isinstance(reg_resp, dict) and str(reg_resp.get("code") or "") == "bad_nonce" and reg_resp.get("next_nonce"):
-                poa_nonce_base = int(reg_resp["next_nonce"]) - i
+                use_n_v2 = int(reg_resp["next_nonce"])
+                poa_nonce_base = use_n_v2 - i
                 signed_fill_v2, fill_txid_local = sign_swap_fill_v2_tx(
                     wallet["privkey"],
                     offer_id=oid,
                     chain=pay_chain,
                     ref=ref_sig,
                     raw_b64=raw_b64_v2,
-                    nonce=int(reg_resp["next_nonce"]),
+                    nonce=use_n_v2,
                     ts=int(time.time()),
                     parents=list(poa_parents_base or []),
                     chain_id=cid,
@@ -3923,6 +4037,8 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 "chain_id": cid,
                 "ref": ref_final,
                 "fill_txid": str(reg_resp.get("fill_txid") or fill_txid_local),
+                "fill_nonce": use_n_v2,
+                "raw_b64": raw_b64_v2,
                 "ttl_s": int(reg_resp.get("ttl_s") or SWAP_V2_CUTOFF_S.get(pay_chain, 900)),
                 "nonce_slot": nmeta.get("slot"),
                 "nonce_account": nmeta.get("nonce_account"),
@@ -4401,7 +4517,7 @@ def maybe_prompt_next_buy_wave(
         return {"active": True, "staged": False, "reason": "cooldown", "wait_s": int(min_prompt_interval_s) - (now_s - last_prompt)}
 
     remaining = max(1, tgt - done)
-    wave_size = max(1, min(2, int(q.get("wave_size") or 2)))
+    wave_size = max(1, min(2, int(q.get("wave_size") or 1)))
     want_cnt = max(1, min(wave_size, free_slots, remaining))
     next_wave_num = int(q.get("waves_staged") or 0) + 1
     excl_list = q.get("exclude_makers") or []
@@ -4489,7 +4605,7 @@ def cmd_sc_buy_queue(args: argparse.Namespace) -> int:
 
     if getattr(args, "start", False):
         tgt = max(1, min(50, int(getattr(args, "target_fills", 8) or 8)))
-        wsize = max(1, min(2, int(getattr(args, "wave_size", 2) or 2)))
+        wsize = max(1, min(2, int(getattr(args, "wave_size", 1) or 1)))
         pair = str(getattr(args, "pair", "SOL-solana") or "SOL-solana")
         max_px = float(args.max_price) if getattr(args, "max_price", None) is not None else None
         excl_raw = str(getattr(args, "exclude_maker", None) or "")
@@ -5217,13 +5333,19 @@ def main() -> int:
     p_sts.add_argument("--card", action="store_true")
     p_sts.add_argument("--notify", action="store_true")
 
+    p_svr = sub.add_parser("sc-v2-resign", help="Re-sign stuck v2_landed Swap v2 fills with fresh nonces (0 extra SOL/ETH spent)")
+    p_svr.add_argument("--offer", default=None, help="64-hex offer id or prefix")
+    p_svr.add_argument("--all-stuck", action="store_true", help="Re-sign all v2_landed takes missing fill receipt")
+    p_svr.add_argument("--dry-run", action="store_true")
+    p_svr.add_argument("--notify", action="store_true")
+
     p_sbq = sub.add_parser("sc-buy-queue", help="Multi-wave self-custody POA buy queue (auto-stages next 2-offer wave for 1-tap approval)")
     p_sbq.add_argument("--pick-price", action="store_true", help="Send a 1-tap inline max-price picker card based on live floor")
     p_sbq.add_argument("--start", action="store_true", help="Start/arm a new multi-wave buy queue")
     p_sbq.add_argument("--status", action="store_true", help="Show current multi-wave buy queue status")
     p_sbq.add_argument("--stop", action="store_true", help="Stop the active multi-wave buy queue")
     p_sbq.add_argument("--target-fills", type=int, default=8, help="Total POA buys to complete across waves (1..50)")
-    p_sbq.add_argument("--wave-size", type=int, default=2, help="Offers per wave (1..2)")
+    p_sbq.add_argument("--wave-size", type=int, default=1, help="Offers per wave (1..2; default 1 for Swap v2 nonce safety)")
     p_sbq.add_argument("--pair", default="SOL-solana")
     p_sbq.add_argument("--max-price", type=float, default=None, help="Optional max price per 1M POA cap")
     p_sbq.add_argument("--wallet", default=None, help="Receiving PoA wallet alias (default k01)")
@@ -5287,6 +5409,7 @@ def main() -> int:
         "sc-swap-take": cmd_sc_swap_take,
         "sc-take-complete": cmd_sc_take_complete,
         "sc-takes-status": cmd_sc_takes_status,
+        "sc-v2-resign": cmd_sc_v2_resign,
         "sc-buy-queue": cmd_sc_buy_queue,
         "confirm-pending": cmd_confirm_pending,
         "intent-post": cmd_intent_post,

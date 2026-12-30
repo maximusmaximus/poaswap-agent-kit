@@ -625,6 +625,73 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertNotIn("moves to Swap v2", msg)
         self.assertEqual(diag["health_reason"], "POAScan: order write status stale.")
 
+    def test_v2_nonce_reservation_stuck_detection_and_resign_recovery(self):
+        import base64
+        import poa_crypto
+        import poaswap_keys
+        import poaswap_wallet
+
+        existing = [
+            {"taker_address": "poa1TakerA", "swap_version": 2, "stage": "v2_landed", "fill_nonce": 72},
+            {"taker_address": "poa1TakerA", "swap_version": 2, "stage": "v2_reserved", "fill_nonce": 73},
+            {"taker_address": "poa1TakerA", "swap_version": 2, "stage": "fill_submitted", "fill_nonce": 99},
+            {"taker_address": "poa1Other", "swap_version": 2, "stage": "v2_landed", "fill_nonce": 120},
+        ]
+        self.assertEqual(poaswap_exec._next_v2_fill_nonce("poa1TakerA", existing, 72), 74)
+        self.assertEqual(poaswap_exec._next_v2_fill_nonce("poa1TakerA", existing, 80), 80)
+
+        now_s = int(time.time())
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"POASWAP_HOME": td}):
+            rec_stuck = {
+                "offer_id": "a" * 64,
+                "swap_version": 2,
+                "ref": "solSigStuck",
+                "stage": "v2_landed",
+                "fill_txid": "b" * 64,
+                "created_at": now_s - 300,
+                "last_receipt_poll_ts": 0,
+            }
+
+            def _fake_poll_http(method, url, body=None, timeout=10.0):
+                if "/api/swap-v2-intents/" in url:
+                    return 200, [{"ref": "solSigStuck", "state": "landed"}], {}
+                return 404, {"error": "not found"}, {}
+
+            with mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_poll_http):
+                pr = poaswap_exec.poll_sc_take_v2(rec_stuck, min_interval_s=0)
+            self.assertEqual(pr["status"], "v2_resign_needed")
+
+            w = poa_crypto.generate_poa_wallet()
+            poaswap_keys.save_wallet("k01", w, set_default=True)
+            rec_stuck["taker_wallet"] = "k01"
+            rec_stuck["taker_address"] = w["address"]
+            rec_stuck["chain"] = "solana"
+            rec_stuck["chain_id"] = "poa-mainnet-1"
+            raw_sample = base64.b64encode(b"finalized-sol-wire-bytes").decode("ascii")
+            posted_bodies = []
+
+            def _fake_resign_http(method, url, body=None, timeout=10.0):
+                if url.endswith("/api/swap-v2-intent"):
+                    posted_bodies.append(body)
+                    return 200, {"ok": True, "state": "landed", "fill": "f" * 64}, {}
+                return 404, {}, {}
+
+            with (
+                mock.patch.object(poaswap_wallet, "sol_rpc", return_value={"transaction": [raw_sample, "base64"]}),
+                mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(74, now_s, ["c" * 64])),
+                mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_resign_http),
+            ):
+                res = poaswap_exec.resign_sc_take_v2(rec_stuck)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["nonce"], 74)
+            self.assertEqual(posted_bodies[0]["fill"]["proof"]["raw"], raw_sample)
+
+            mod = _load_inline_plugin()
+            with mock.patch.object(poaswap_exec, "cmd_sc_v2_resign", return_value=0):
+                r_btn = mod._execute_psw_action("psw:v2_resign")
+            self.assertTrue(r_btn["ok"])
+        self.assertIn("psw:v2_resign", mod._MUTATING_PREFIXES)
+
 
 if __name__ == "__main__":
     unittest.main()

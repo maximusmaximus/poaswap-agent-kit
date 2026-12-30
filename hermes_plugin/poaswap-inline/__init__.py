@@ -39,7 +39,7 @@ HEARTBEAT_INTERVAL_S = 5.0
 CONFIRM_MAX_RETRIES = 3
 CONFIRM_RETRY_BACKOFFS: Tuple[float, ...] = (2.0, 4.0)
 _NON_RETRYABLE_BROADCAST_OPS = frozenset({"sc_take_complete", "sol_nonce_init", "sol_transfer"})
-_MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_", "psw:restage_wave", "psw:heal_queue", "psw:topup:", "psw:link_chain:")
+_MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_", "psw:restage_wave", "psw:heal_queue", "psw:topup:", "psw:link_chain:", "psw:v2_resign")
 
 # Chat-wide concurrency lock: prevents tapping ANY other button in the same chat while running.
 _CHAT_IN_FLIGHT: Dict[str, Dict[str, Any]] = {}
@@ -349,6 +349,11 @@ def _describe_action(action: str) -> Dict[str, Any]:
             "Loading Action Menu",
             "⏳ Opening action menu...",
             "⏳ Loading state-aware action buttons (~1–2s)...",
+        ),
+        "psw:v2_resign": (
+            "Re-Signing Stuck Swap v2 Fill",
+            "⏳ Re-signing fill (0 SOL)...",
+            "⏳ Fetching finalized Solana bytes & re-POSTing swap-fill v2 at fresh nonce (0 extra SOL spent)...",
         ),
     }
     if action in table:
@@ -988,6 +993,27 @@ def _execute_psw_action(
         if rc == 0:
             return {"ok": True, "mode": "restore", "toast": "🔗 Chain link staged below!", "status_note": f"🔗 Staged verified chain link {w_a} -> {c_a} below ({_now_hms()})."}
         return {"ok": False, "mode": "reply", "toast": "Link stage failed", "text": f"⚠️ Could not stage chain link {w_a} -> {c_a}: {out[:220]}", "inline_rows": None}
+
+    if action == "psw:v2_resign":
+        rc, out = _run_captured(
+            poaswap_exec.cmd_sc_v2_resign,
+            argparse.Namespace(offer=None, all_stuck=True, dry_run=False, notify=False),
+        )
+        parsed_r: Dict[str, Any] = {}
+        try:
+            parsed_r = json.loads(out) if out else {}
+        except Exception:
+            pass
+        cnt_r = int(parsed_r.get("resigned") or 0)
+        tot_r = int(parsed_r.get("total") or cnt_r)
+        if rc == 0:
+            msg_r = (
+                f"✅ Re-Signed ({_now_hms()}) — {cnt_r}/{tot_r} stuck Swap v2 fill(s) resubmitted at fresh nonces (0 extra SOL spent)."
+                if tot_r
+                else f"✅ All Clear ({_now_hms()}) — No stuck v2_landed fills need re-signing."
+            )
+            return {"ok": True, "mode": "reply", "toast": f"Re-signed {cnt_r} fill(s)", "text": msg_r, "inline_rows": [[{"text": "🔄 Check Active Buys", "callback_data": "psw:takes_poll"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status"}]]}
+        return {"ok": False, "mode": "reply", "toast": "Resign check failed", "text": f"⚠️ Re-sign stopped ({_now_hms()}): {out[:200]}", "inline_rows": None}
 
     if action == "psw:stage_cancels":
         rc, out = _run_captured(
