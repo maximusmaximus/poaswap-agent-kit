@@ -913,6 +913,61 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertIn(f"https://poascan.io/tx/{fill_id}", alert_txt)
         self.assertIn(f"https://solscan.io/tx/{sol_sig}", alert_txt)
 
+    def test_view_all_fills_and_expanded_progress_card(self):
+        import poaswap_cli
+
+        addr = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+        now_s = int(time.time())
+        takes_8 = [
+            {
+                "offer_id": f"{i:02d}" + "a" * 62,
+                "stage": "fill_submitted",
+                "taker_wallet": "k01",
+                "taker_address": addr,
+                "poa_amount": "36000000.000000",
+                "taker_receives_poa": "35640000.000000",
+                "want_amount": "0.0792",
+                "asset": "SOL",
+                "chain": "solana",
+                "fill_txid": f"{i:02d}" + "b" * 62,
+                "ref": f"{i}Sig111111111111111111111111111111111111111111",
+                "updated_at": now_s - (i * 120),
+            }
+            for i in range(1, 9)
+        ]
+        prog_txt, prog_rows, has_act = poaswap_exec.render_sc_takes_progress_card(takes_8, now_ts=now_s)
+        self.assertFalse(has_act)
+        self.assertIn("8 filled · 0 expired in 24h", prog_txt)
+        for i in range(1, 9):
+            self.assertIn(f"{i:02d}aaaa", prog_txt)
+        cbs = [b["callback_data"] for r in prog_rows for b in r]
+        self.assertIn("psw:fills_all", cbs)
+
+        all_txt, all_rows = poaswap_exec.render_all_fills_card(takes_8, now_ts=now_s)
+        self.assertIn("All Swap Fills (24h · 8 filled", all_txt)
+        self.assertIn("285,120,000 POA net", all_txt)
+        self.assertLessEqual(len(all_txt), 3650)
+        for i in range(1, 9):
+            self.assertIn(f"#{i} ", all_txt)
+            self.assertIn(f"https://poascan.io/tx/{i:02d}" + "b" * 62, all_txt)
+        for r in all_rows:
+            for b in r:
+                self.assertTrue(b["callback_data"].startswith("psw:"))
+                self.assertLessEqual(len(b["callback_data"].encode("utf-8")), 64)
+
+        mod = _load_inline_plugin()
+        with mock.patch.object(poaswap_exec, "list_sc_takes", return_value=takes_8):
+            res = mod._execute_psw_action("psw:fills_all")
+        self.assertTrue(res["ok"])
+        self.assertIn("All Swap Fills", res["text"])
+        self.assertTrue(any(b["callback_data"] == "psw:portfolio" for r in res["inline_rows"] for b in r))
+
+        with mock.patch.object(poaswap_cli, "cmd_portfolio", return_value=0):
+            res_pf = mod._execute_psw_action("psw:portfolio")
+        self.assertTrue(res_pf["ok"])
+        self.assertTrue(any(b["callback_data"] == "psw:fills_all" for r in res_pf["inline_rows"] for b in r))
+        self.assertEqual(mod._describe_action("psw:fills_all")["short"], "Loading All Swap Fills")
+
 
 if __name__ == "__main__":
     unittest.main()

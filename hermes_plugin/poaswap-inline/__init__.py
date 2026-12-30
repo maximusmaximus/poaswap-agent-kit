@@ -310,6 +310,11 @@ def _describe_action(action: str) -> Dict[str, Any]:
             "⏳ Fetching POA balances...",
             "⏳ Fetching live POA wallet balances...",
         ),
+        "psw:fills_all": (
+            "Loading All Swap Fills",
+            "⏳ Loading swap fills...",
+            "⏳ Fetching completed 24h swap fills & TX links...",
+        ),
         "psw:chains": (
             "Loading Chain Links",
             "⏳ Checking verified chains...",
@@ -1028,6 +1033,10 @@ def _execute_psw_action(
             return {"ok": True, "mode": "restore", "toast": "🧹 Cancel batch staged below!", "status_note": f"🧹 Staged batch cancel card below ({_now_hms()})."}
         return {"ok": False, "mode": "reply", "toast": "No expired offers", "text": "ℹ️ No expired offers found in escrow (or check failed).", "inline_rows": None}
 
+    if action == "psw:fills_all":
+        txt_f, rows_f = poaswap_exec.render_all_fills_card(poaswap_exec.list_sc_takes())
+        return {"ok": True, "mode": "reply", "toast": "Loaded all fills", "text": txt_f, "inline_rows": rows_f}
+
     card_cmds = {
         "psw:book": (poaswap_cli.cmd_book, argparse.Namespace(pair="SOL-solana", card=True)),
         "psw:my_swaps": (poaswap_cli.cmd_my_swaps, argparse.Namespace(card=True)),
@@ -1038,7 +1047,12 @@ def _execute_psw_action(
     if action in card_cmds:
         fn, ns = card_cmds[action]
         _, txt = _run_captured(fn, ns)
-        return {"ok": True, "mode": "reply", "toast": "Updated", "text": txt or "No data.", "inline_rows": None}
+        ir = (
+            [[{"text": "📜 View All Fills", "callback_data": "psw:fills_all"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status"}]]
+            if action == "psw:portfolio"
+            else None
+        )
+        return {"ok": True, "mode": "reply", "toast": "Updated", "text": txt or "No data.", "inline_rows": ir}
 
     return {"ok": False, "mode": "restore", "toast": f"Unknown action: {action}"}
 

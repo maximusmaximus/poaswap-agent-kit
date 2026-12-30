@@ -2125,6 +2125,73 @@ def render_buy_queue_card(
     return text, rows
 
 
+def render_all_fills_card(
+    takes: List[Dict[str, Any]],
+    *,
+    now_ts: Optional[int] = None,
+    window_s: int = 86400,
+    max_show: int = 15,
+    max_chars: int = 3650,
+) -> Tuple[str, List[List[Dict[str, str]]]]:
+    """Render full completed swap fills (24h default) with dest wallet, totals & explorer TX links."""
+    from decimal import Decimal
+
+    now_s = int(now_ts if now_ts is not None else time.time())
+    ts_str = time.strftime("%H:%M:%S", time.localtime(now_s))
+    in_win = [
+        t for t in takes
+        if t.get("stage") in ("fill_submitted", "voided")
+        and (now_s - int(t.get("updated_at") or t.get("created_at") or 0)) <= window_s
+    ]
+    filled = sorted(
+        [t for t in in_win if t.get("stage") == "fill_submitted"],
+        key=lambda r: int(r.get("updated_at") or r.get("created_at") or 0),
+        reverse=True,
+    )
+    void_n = sum(1 for t in in_win if t.get("stage") == "voided")
+    win_lbl = f"{int(round(window_s / 3600))}h" if window_s >= 3600 else f"{window_s}s"
+    rows = [
+        [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+        [{"text": "🔄 Live Status", "callback_data": "psw:live_status"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}],
+    ]
+    if not filled:
+        lines = [
+            f"📜 Completed Swap Fills ({win_lbl} · 0 filled · {void_n} expired)",
+            "• No completed fills in this window.",
+            f"• Updated {ts_str}",
+        ]
+        return "\n".join(lines), rows
+
+    net_tot = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in filled)
+    gross_tot = sum(Decimal(str(t.get("poa_amount") or "0")) for t in filled)
+    sol_tot = sum(Decimal(str(t.get("want_amount") or "0")) for t in filled if str(t.get("asset") or "SOL").upper() == "SOL")
+    sol_part = f" · {format_asset_human(sol_tot)} SOL" if sol_tot > 0 else ""
+    lines = [
+        f"📜 All Swap Fills ({win_lbl} · {len(filled)} filled · {void_n} expired)",
+        f"• Total Received: +{format_poa_human(str(net_tot))} POA net ({format_poa_human(str(gross_tot))} gross{sol_part})",
+    ]
+    cur_len = sum(len(x) + 1 for x in lines)
+    shown = 0
+    for idx_f, t in enumerate(filled[:max_show], 1):
+        dest_a = str(t.get("taker_wallet") or "?")
+        dest_ad = str(t.get("taker_address") or "")
+        dest_s = f"{dest_a} ({short_id(dest_ad, 6, 4)})" if dest_ad else dest_a
+        blk = f"#{idx_f} {short_id(t['offer_id'], 6, 4)}: +{format_poa_human(t.get('taker_receives_poa'))} POA -> {dest_s} ({t.get('want_amount')} {t.get('asset')})"
+        if t.get("fill_txid"):
+            blk += f"\n   · PoA TX: {short_id(t['fill_txid'], 6, 4)} · https://poascan.io/tx/{t['fill_txid']}"
+        if t.get("ref") and str(t.get("chain") or "solana").lower() == "solana":
+            blk += f"\n   · SOL TX: {short_id(t['ref'], 6, 4)} · https://solscan.io/tx/{t['ref']}"
+        if cur_len + len(blk) + 40 > max_chars and shown > 0:
+            break
+        lines.append(blk)
+        cur_len += len(blk) + 1
+        shown += 1
+    if shown < len(filled):
+        lines.append(f"• …and {len(filled) - shown} more older fill(s).")
+    lines.append(f"• Updated {ts_str}")
+    return "\n".join(lines), rows
+
+
 def render_sc_takes_progress_card(
     takes: List[Dict[str, Any]],
     *,
@@ -2168,7 +2235,9 @@ def render_sc_takes_progress_card(
             sol_tot = sum(Decimal(str(t.get("want_amount") or "0")) for t in filled_list if str(t.get("asset") or "SOL").upper() == "SOL")
             sol_part = f" ({format_asset_human(sol_tot)} SOL)" if sol_tot > 0 else ""
             lines.append(f"• Total Received (24h): +{format_poa_human(str(net_tot))} POA net{sol_part}")
-        for t in recent_done[:4]:
+        cur_len = sum(len(x) + 1 for x in lines)
+        shown_done = 0
+        for t in recent_done[:9]:
             is_fill = t.get("stage") == "fill_submitted"
             ic = "✅" if is_fill else "🚫"
             dest_a = str(t.get("taker_wallet") or "?")
@@ -2182,7 +2251,13 @@ def render_sc_takes_progress_card(
                 line_r += f"\n   · PoA TX: {short_id(t['fill_txid'], 6, 4)} · https://poascan.io/tx/{t['fill_txid']}"
             if is_fill and t.get("ref") and str(t.get("chain") or "solana").lower() == "solana":
                 line_r += f"\n   · SOL TX: {short_id(t['ref'], 6, 4)} · https://solscan.io/tx/{t['ref']}"
+            if cur_len + len(line_r) + 120 > 3500 and shown_done > 0:
+                break
             lines.append(line_r)
+            cur_len += len(line_r) + 1
+            shown_done += 1
+        if shown_done < len(recent_done):
+            lines.append(f"• …+{len(recent_done) - shown_done} more in 24h (tap 📜 View All Fills)")
         if q_active:
             bar = format_progress_bar(int(q_active.get("completed_fills") or 0), int(q_active.get("target_fills") or 1))
             lines.append(f"• Wave Queue: {bar} (auto-stages next wave)")
@@ -2190,6 +2265,8 @@ def render_sc_takes_progress_card(
         rows = [
             [{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status"}],
         ]
+        if filled_n > 0:
+            rows.append([{"text": f"📜 View All Fills ({filled_n})", "callback_data": "psw:fills_all"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}])
         if void_n > 0:
             rows.append([{"text": "📣 Post Buy Intent (RFQ)", "callback_data": build_rfq_fallback_callback()}, {"text": "⏭️ Skip AFK Sellers", "callback_data": "psw:stage_buy2_skip_afk"}])
         if q_active:
@@ -4502,6 +4579,10 @@ def cmd_sc_takes_status(args: argparse.Namespace) -> int:
             _stage_sc_complete_pointer(newly_ready)
             send_preset("receipt-ready", text=f"⚡ {len(newly_ready)} Seller Receipt(s) Verified!\n• Tap ✅ Complete Swap Take to pay & claim your POA:")
 
+    if getattr(args, "all_fills", False):
+        text, _ = render_all_fills_card(takes)
+        print(text)
+        return 0
     if getattr(args, "card", False):
         text, _, _ = render_sc_takes_progress_card(takes, buy_queue=load_buy_queue())
         print(text)
@@ -5397,6 +5478,7 @@ def main() -> int:
     p_sts = sub.add_parser("sc-takes-status", help="Show active/completed self-custody POA buys (optional --poll)")
     p_sts.add_argument("--poll", action="store_true", help="Poll minepoa /api/swap-receipt-read once (>= 10s throttle)")
     p_sts.add_argument("--card", action="store_true")
+    p_sts.add_argument("--all-fills", action="store_true", help="Show all completed 24h swap fills with TX links")
     p_sts.add_argument("--notify", action="store_true")
 
     p_svr = sub.add_parser("sc-v2-resign", help="Re-sign stuck v2_landed Swap v2 fills with fresh nonces (0 extra SOL/ETH spent)")
