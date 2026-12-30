@@ -692,6 +692,80 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
             self.assertTrue(r_btn["ok"])
         self.assertIn("psw:v2_resign", mod._MUTATING_PREFIXES)
 
+    def test_auto_pick_skips_reserved_v2_and_offer_accepts_prefix(self):
+        import argparse
+        import contextlib
+        import io
+        import poaswap_wallet
+
+        oid_res = "5810ed160bee" + "1" * 52
+        oid_ok = "e2c268d10570" + "2" * 52
+        now_s = int(time.time())
+        book_doc = {
+            "pairs": [
+                {
+                    "asset": "SOL",
+                    "chain": "solana",
+                    "asks": [
+                        {"id": oid_res, "px": 0.0022, "poa": 35_000_000.0, "want": 0.077, "exp": now_s + 36000, "v": 2, "takeable": True, "payout": {"state": "verified", "chain": "solana", "address": "11111111111111111111111111111111"}, "maker": {"addr": "poa1MakerRes"}, "v2_intents_reserved": 0, "v2_intents_stale": True},
+                        {"id": oid_ok, "px": 0.0022, "poa": 39_000_000.0, "want": 0.0858, "exp": now_s + 36000, "v": 2, "takeable": True, "payout": {"state": "verified", "chain": "solana", "address": "11111111111111111111111111111111"}, "maker": {"addr": "poa1MakerOk"}, "v2_intents_reserved": 0, "v2_intents_stale": False},
+                    ],
+                }
+            ]
+        }
+
+        def _fake_inspect(oid):
+            if oid == oid_res:
+                raise RuntimeError("OFFER_SPOKEN_FOR: Swap v2 offer 5810ed…1111 is already reserved (reserved).")
+            return {
+                "offer_id": oid_ok, "maker": "poa1MakerOk", "poa_locked": "39000000.000000", "taker_receives_poa": "38610000.000000",
+                "want_chain": "solana", "want_asset": "SOL", "want_amount": "0.0858", "want_to": "11111111111111111111111111111111",
+                "expires_ts": now_s + 36000, "swap_version": 2, "release": "attested",
+            }
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"POASWAP_HOME": td}):
+            buf = io.StringIO()
+            with (
+                mock.patch.object(poaswap_exec, "load_wallet", return_value=("k01", {"address": "poa1TakerAddr"})),
+                mock.patch.object(poaswap_exec, "list_sc_takes", return_value=[]),
+                mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "OK_V2", {})),
+                mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, {})),
+                mock.patch.object(poaswap_exec, "rest_get", return_value=(200, book_doc)),
+                mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", side_effect=_fake_inspect),
+                mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "chain_key": "solana", "addr": "11111111111111111111111111111111", "verified": True}),
+                mock.patch.object(poaswap_exec, "_find_vault_crypto_alias_by_addr", return_value="sol-main"),
+                mock.patch.object(poaswap_wallet, "load_crypto_wallet", return_value=("sol-main", {"chain": "solana", "address": "11111111111111111111111111111111", "label": "SOL Main"})),
+                mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 500_000_000, "sol": "0.5"}),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = poaswap_exec.cmd_sc_swap_take(argparse.Namespace(
+                    offer=None, auto=True, pair="SOL-solana", count=1, max_price=None,
+                    cheapest_only=True, exclude_maker=None, include_voided_makers=False,
+                    skip_afk=False, wallet="k01", from_crypto=None, nonce_slot=None,
+                    allow_recent_blockhash=False, dry_run=True, confirm=None, notify=False,
+                ))
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(buf.getvalue())["offers"][0]["offer_id"], oid_ok)
+
+            buf_typo = io.StringIO()
+            typo_oid = "e2c268d10570" + "f" * 52
+            with (
+                mock.patch.object(poaswap_exec, "load_wallet", return_value=("k01", {"address": "poa1TakerAddr"})),
+                mock.patch.object(poaswap_exec, "list_sc_takes", return_value=[]),
+                mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "OK_V2", {})),
+                mock.patch.object(poaswap_exec, "rest_get", return_value=(200, book_doc)),
+                mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", side_effect=RuntimeError("OFFER_NOT_FOUND: HTTP 404")),
+                contextlib.redirect_stdout(buf_typo),
+            ):
+                rc_t = poaswap_exec.cmd_sc_swap_take(argparse.Namespace(
+                    offer=typo_oid, auto=False, pair="SOL-solana", count=1, max_price=None,
+                    cheapest_only=False, exclude_maker=None, include_voided_makers=False,
+                    skip_afk=False, wallet="k01", from_crypto=None, nonce_slot=None,
+                    allow_recent_blockhash=False, dry_run=True, confirm=None, notify=False,
+                ))
+            self.assertEqual(rc_t, 2)
+            self.assertEqual(json.loads(buf_typo.getvalue())["did_you_mean"], oid_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

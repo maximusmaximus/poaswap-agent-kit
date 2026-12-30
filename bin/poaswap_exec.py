@@ -2583,6 +2583,8 @@ def _pick_uncontested_book_offers_detailed(
             continue
         if a.get("takeable") is False or a.get("spoken_for") is True or a.get("held") is True:
             continue
+        if int(a.get("v2_intents_reserved") or 0) > 0 and not a.get("v2_intents_stale"):
+            continue
         payout = a.get("payout") if isinstance(a.get("payout"), dict) else {}
         if payout and str(payout.get("state") or "").lower() != "verified":
             continue
@@ -3254,14 +3256,26 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
     if cached_by_id:
         inspect_ctx["cached_by_id"] = cached_by_id
 
+    auto_candidates: List[Dict[str, Any]] = []
+    auto_target_cnt = 0
     if getattr(args, "offer", None):
-        req_offers = [x.strip().lower() for x in str(args.offer).split(",") if x.strip()]
+        raw_req = [x.strip().lower() for x in str(args.offer).split(",") if x.strip()]
+        for ro in raw_req:
+            if len(ro) == 64 and re.fullmatch(r"[0-9a-f]{64}", ro):
+                req_offers.append(ro)
+            else:
+                rp = resolve_offer_prefix(ro)
+                if not rp.get("ok"):
+                    print(json.dumps({"ok": False, "code": rp.get("code") or "INVALID_OFFER_PREFIX", "offer": ro, "error": rp.get("error") or f"Could not resolve offer prefix '{ro}'."}, indent=2))
+                    return 2
+                req_offers.append(str(rp["offer_id"]))
     elif getattr(args, "auto", False):
         cnt = max(1, min(2, int(getattr(args, "count", 1) or 1)))
         if remaining_cap == 0:
             print(json.dumps({"ok": False, "code": "OPEN_TAKE_LIMIT", "active_takes": len(active_for_wallet), "error": f"Wallet '{alias}' already has 2 open takes (network max per address). Wait for receipts or complete them first."}, indent=2))
             return 2
         cnt = min(cnt, remaining_cap)
+        auto_target_cnt = cnt
         pair = str(getattr(args, "pair", "SOL-solana") or "SOL-solana")
         max_px = float(args.max_price) if getattr(args, "max_price", None) is not None else None
         c_swaps, shared_swaps_map = _fetch_live_swaps_by_id(attempts=3, timeout=8.0)
@@ -3356,11 +3370,11 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                     )
                 )
                 return 2
-            detailed = non_afk_all[:cnt]
+            detailed = non_afk_all[: max(cnt * 8, 16)]
         else:
             detailed = _pick_uncontested_book_offers_detailed(
                 pair,
-                cnt,
+                max(cnt * 8, 16),
                 max_price=max_px,
                 exclude_ids=used_offer_ids,
                 exclude_makers=excl_makers,
@@ -3370,7 +3384,8 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 require_v2=v2_only,
                 live_swaps_map=shared_swaps_map,
             )
-        req_offers = [str(r["offer_id"]) for r in detailed]
+        auto_candidates = list(detailed)
+        req_offers = [str(r["offer_id"]) for r in detailed[:cnt]]
         picked_meta = {str(r["offer_id"]): r for r in detailed}
         if not req_offers:
             if v2_only:
@@ -3389,8 +3404,30 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
 
     prev_ctx = getattr(_INSPECT_TLS, "ctx", None)
     _INSPECT_TLS.ctx = inspect_ctx
+    skipped_reserved: List[Dict[str, str]] = []
     try:
-        offers_info = [_inspect_live_offer_for_take(oid) for oid in req_offers]
+        if auto_candidates and auto_target_cnt > 0:
+            offers_info = []
+            for cand in auto_candidates:
+                cid_cand = str(cand["offer_id"])
+                try:
+                    info_cand = _inspect_live_offer_for_take(cid_cand)
+                except RuntimeError as exc_c:
+                    err_c = redact_secrets(str(exc_c))
+                    code_c = err_c.split(":", 1)[0].strip() if ":" in err_c else "OFFER_INSPECT_FAILED"
+                    if code_c in ("OFFER_SPOKEN_FOR", "OFFER_NOT_OPEN", "OFFER_EXPIRING", "OFFER_UNVERIFIED", "OFFER_NOT_FOUND"):
+                        skipped_reserved.append({"offer_id": cid_cand, "code": code_c})
+                        continue
+                    raise
+                offers_info.append(info_cand)
+                if len(offers_info) >= auto_target_cnt:
+                    break
+            if not offers_info:
+                print(json.dumps({"ok": False, "code": "NO_UNRESERVED_OFFERS", "skipped": skipped_reserved[:10], "error": "All candidate offers on the book are already reserved or expired (0 funds spent)."}, indent=2))
+                return 2
+            req_offers = [o["offer_id"] for o in offers_info]
+        else:
+            offers_info = [_inspect_live_offer_for_take(oid) for oid in req_offers]
     except RuntimeError as exc:
         err_s = redact_secrets(str(exc))
         if ":" in err_s:
@@ -3399,7 +3436,13 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
             detail_s = detail_s.strip()
         else:
             code_s, detail_s = "OFFER_INSPECT_FAILED", err_s
-        print(json.dumps({"ok": False, "code": code_s, "error": detail_s}, indent=2))
+        err_out: Dict[str, Any] = {"ok": False, "code": code_s, "error": detail_s}
+        if code_s == "OFFER_NOT_FOUND" and len(req_offers) == 1 and len(req_offers[0]) == 64:
+            hint_r = resolve_offer_prefix(req_offers[0][:8])
+            if hint_r.get("ok"):
+                err_out["did_you_mean"] = hint_r["offer_id"]
+                err_out["error"] = f"{detail_s} — did you mean {hint_r['offer_id']}? (You can pass an 8+ char prefix to --offer.)"
+        print(json.dumps(err_out, indent=2))
         return 2
     finally:
         _INSPECT_TLS.ctx = prev_ctx
