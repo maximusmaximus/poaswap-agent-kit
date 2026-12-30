@@ -484,18 +484,29 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
                     if w_key in auto_resigned_wallets or (last_try and now_s - last_try < 180):
                         continue
                     r_auto = resign_sc_take_v2(t, dry_run=False)
-                    t["auto_resign_attempts"] = attempts + 1
                     t["last_auto_resign_ts"] = now_s
                     if r_auto.get("ok"):
+                        t["auto_resign_attempts"] = attempts + 1
                         t["v2_resign_notified"] = False
                         save_sc_take(t)
                         if w_key:
                             auto_resigned_wallets.add(w_key)
                         auto_resigned_count += 1
                         continue
-                    t["last_auto_resign_error"] = str(r_auto.get("error") or r_auto.get("code") or "resign failed")[:180]
+                    err_auto = str(r_auto.get("error") or r_auto.get("code") or "resign failed")[:180]
+                    code_auto = str(r_auto.get("code") or "").upper()
+                    http_auto = int(r_auto.get("http_status") or 0)
+                    err_low = err_auto.lower()
+                    is_transient = (
+                        code_auto == "UPSTREAM_UNAVAILABLE"
+                        or http_auto in (0, 429, 502, 503, 504)
+                        or any(tok in err_low for tok in ("rate limit", "too many", "timeout", "timed out", "busy", "temporar"))
+                    )
+                    if not is_transient:
+                        t["auto_resign_attempts"] = attempts + 1
+                    t["last_auto_resign_error"] = err_auto
                     save_sc_take(t)
-                    if t["auto_resign_attempts"] < 3:
+                    if int(t.get("auto_resign_attempts") or 0) < 3 or is_transient:
                         continue
                 if not t.get("v2_resign_notified"):
                     t["v2_resign_notified"] = True

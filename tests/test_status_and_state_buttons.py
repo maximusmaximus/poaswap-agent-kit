@@ -1091,6 +1091,22 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertIn("2 Stacked Swap Order(s) Settled", sw_sent[0][1])
         self.assertIn("3,000,000 POA", sw_sent[0][1])
 
+        t_rl = {"offer_id": "ff" + "6" * 62, "stage": "v2_landed", "taker_wallet": "k03", "taker_address": addr3, "taker_receives_poa": "990000.000000", "want_amount": "0.0028", "asset": "SOL", "chain": "solana", "ref": "r6", "auto_resign_attempts": 2, "created_at": now_s - 600}
+        with (
+            mock.patch.object(poaswap_exec, "list_sc_takes", return_value=[t_rl]),
+            mock.patch.object(poaswap_exec, "poll_sc_take_v2", return_value={"status": "v2_resign_needed", "error": "missing receipt", "take": t_rl}),
+            mock.patch.object(poaswap_exec, "resign_sc_take_v2", return_value={"ok": False, "code": "RESIGN_FAILED", "http_status": 429, "error": "rate limited"}),
+            mock.patch.object(poaswap_exec, "save_sc_take"),
+            mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card"),
+            mock.patch.object(poaswap_exec, "load_buy_queue", return_value={}),
+            mock.patch.object(poaswap_watch, "heal_stale_approvals_and_queue", return_value={"healed": False}),
+            mock.patch.object(poaswap_watch, "send_inline") as m_si_rl,
+        ):
+            rep_rl = poaswap_watch.process_sc_takes({"swaps": {}})
+        self.assertEqual(t_rl["auto_resign_attempts"], 2)
+        self.assertEqual(rep_rl["manual_resign"], 0)
+        m_si_rl.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
