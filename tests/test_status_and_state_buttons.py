@@ -968,6 +968,40 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertTrue(any(b["callback_data"] == "psw:fills_all" for r in res_pf["inline_rows"] for b in r))
         self.assertEqual(mod._describe_action("psw:fills_all")["short"], "Loading All Swap Fills")
 
+    def test_link_chain_skips_already_verified_and_replaces_stale_prompt(self):
+        import poaswap_wallet
+
+        poa_addr = "poa184PHx5R2eoDGr54zUbMv4Abjhb1wrU7jY4oo8vCJ2A3p"
+        sol_addr = "D9naGriQXAhCemELF65L5kATtZmfzxJ87y2vcCpPyMVX"
+        mod = _load_inline_plugin()
+        with (
+            mock.patch.object(poaswap_exec, "load_wallet", return_value=("k02", {"address": poa_addr})),
+            mock.patch.object(poaswap_wallet, "load_crypto_wallet", return_value=("sol-01", {"chain": "solana", "address": sol_addr})),
+            mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "verified": True, "addr": sol_addr}),
+            mock.patch.object(poaswap_exec, "cmd_sc_chains_update") as m_upd,
+        ):
+            r1 = mod._execute_psw_action("psw:link_chain:k02:sol-01")
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["mode"], "edit")
+        self.assertIn("Already Linked & Verified", r1["text"])
+        m_upd.assert_not_called()
+
+        def _fake_stage(_args):
+            print(json.dumps({"ok": True, "replaced_pending_wallet": "k01"}))
+            return 0
+
+        with (
+            mock.patch.object(poaswap_exec, "load_wallet", return_value=("k02", {"address": poa_addr})),
+            mock.patch.object(poaswap_wallet, "load_crypto_wallet", return_value=("sol-01", {"chain": "solana", "address": sol_addr})),
+            mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "verified": False, "addr": sol_addr}),
+            mock.patch.object(poaswap_exec, "cmd_sc_chains_update", side_effect=_fake_stage),
+        ):
+            r2 = mod._execute_psw_action("psw:link_chain:k02:sol-01")
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["mode"], "edit")
+        self.assertIn("Approval Card Sent Below", r2["text"])
+        self.assertIn("Replaced unapproved card: k01", r2["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

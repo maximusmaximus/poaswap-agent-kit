@@ -1047,10 +1047,20 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
             dry_endpoint=True,
         )
         tok = mint_token(binding, summary=f"Update verified chains map for {alias}") if dry_check["ok"] else None
+        replaced_wallet: Optional[str] = None
         if tok:
             now_s = int(time.time())
+            p_chains = get_state_dir() / "pending_sc_chains.json"
+            if p_chains.is_file():
+                try:
+                    prev_p = json.loads(p_chains.read_text(encoding="utf-8")) or {}
+                    prev_w = str(prev_p.get("wallet") or "").strip()
+                    if prev_w and prev_w != alias and int(prev_p.get("expires_at") or 0) > now_s:
+                        replaced_wallet = prev_w
+                except Exception:
+                    pass
             _atomic_write_state(
-                get_state_dir() / "pending_sc_chains.json",
+                p_chains,
                 {
                     "op": "sc_chains_update",
                     "wallet": alias,
@@ -1075,13 +1085,31 @@ def cmd_sc_chains_update(args: argparse.Namespace) -> int:
             "auto_signed_proofs": auto_signed,
             "confirm_token": tok["confirm_token"] if tok else None,
         }
+        if replaced_wallet:
+            out["replaced_pending_wallet"] = replaced_wallet
         if dry_check.get("nonce_healed_from") is not None:
             out["nonce_healed_from"] = dry_check["nonce_healed_from"]
         print(json.dumps(out, indent=2))
         if args.notify and dry_check["ok"]:
-            desc = ", ".join(f"{k}={short_id(v, 6, 4)}" for k, v in chains.items())
-            p_note = f"✓ poa-owns proof ({', '.join(sorted(proofs.keys()))})" if proofs else "⚠️ UNVERIFIED"
-            send_preset("confirm-key", text=f"🔗 Update Verified Chains Map ({alias})\n• Chains: {desc}\n• Ownership Proof: {p_note}")
+            desc_parts = []
+            for k, v in chains.items():
+                lbl_a = str(crypto_wallet).strip() if (crypto_wallet and k == _minepoa_chain_key(getattr(args, "chain", None) or k)) else ""
+                if not lbl_a:
+                    lbl_a = _find_vault_crypto_alias_by_addr(v, k) or ""
+                desc_parts.append(f"{lbl_a} ({short_id(v, 6, 4)})" if lbl_a else f"{k}: {short_id(v, 6, 4)}")
+            p_note = "Signed & verified (0 POA / 0 SOL spent)" if proofs else "⚠️ UNVERIFIED (no proof)"
+            rep_line = f"\n• Replaced: unapproved {replaced_wallet} card" if replaced_wallet else ""
+            send_preset(
+                "confirm-key",
+                text=(
+                    f"🔗 Link & Verify Payout Wallet\n"
+                    f"• Account: {alias}\n"
+                    f"• Payout: {', '.join(desc_parts)}\n"
+                    f"• Proof: {p_note}"
+                    f"{rep_line}\n"
+                    f"• Tap 🔑 Approve Key Action below within 5m."
+                ),
+            )
         return 0 if dry_check["ok"] else 2
     ok, code, msg = verify_and_consume(args.confirm, binding)
     if not ok:

@@ -987,6 +987,28 @@ def _execute_psw_action(
         if len(parts) < 4:
             return {"ok": False, "mode": "reply", "toast": "Invalid link", "text": "⚠️ Missing wallet/crypto alias (0 funds spent).", "inline_rows": None}
         w_a, c_a = parts[2].strip(), parts[3].strip()
+        nav_rows = [[{"text": "🔗 Chains Status", "callback_data": "psw:chains"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}]]
+        try:
+            _, w_doc = poaswap_exec.load_wallet(w_a)
+            _, c_doc = poaswap_wallet.load_crypto_wallet(c_a)
+            c_addr = str(c_doc.get("address") or "").strip()
+            c_chain = str(c_doc.get("chain") or "solana").lower()
+            cur = poaswap_exec.resolve_verified_payout_address(w_doc["address"], c_chain)
+            if cur.get("ok") and cur.get("verified") and str(cur.get("addr") or "").strip().lower() == c_addr.lower():
+                short_c = f"{c_addr[:6]}…{c_addr[-4:]}" if len(c_addr) > 12 else c_addr
+                return {
+                    "ok": True,
+                    "mode": "edit",
+                    "toast": "✅ Already linked & verified!",
+                    "text": (
+                        f"✅ Already Linked & Verified\n"
+                        f"• {w_a} → {c_a} ({short_c})\n"
+                        f"• No approval needed — 0 transactions staged."
+                    ),
+                    "inline_rows": nav_rows,
+                }
+        except Exception:
+            pass
         rc, out = _run_captured(
             poaswap_exec.cmd_sc_chains_update,
             argparse.Namespace(
@@ -996,8 +1018,25 @@ def _execute_psw_action(
             ),
         )
         if rc == 0:
-            return {"ok": True, "mode": "restore", "toast": "🔗 Chain link staged below!", "status_note": f"🔗 Staged verified chain link {w_a} -> {c_a} below ({_now_hms()})."}
-        return {"ok": False, "mode": "reply", "toast": "Link stage failed", "text": f"⚠️ Could not stage chain link {w_a} -> {c_a}: {out[:220]}", "inline_rows": None}
+            rep_w = ""
+            try:
+                rep_w = str((json.loads(out) or {}).get("replaced_pending_wallet") or "").strip()
+            except Exception:
+                pass
+            rep_line = f"\n• Replaced unapproved card: {rep_w}" if rep_w else ""
+            return {
+                "ok": True,
+                "mode": "edit",
+                "toast": "🔗 Approval card sent below!",
+                "text": (
+                    f"🔗 Approval Card Sent Below ({_now_hms()})\n"
+                    f"• Pending link: {w_a} → {c_a}"
+                    f"{rep_line}\n"
+                    f"• Tap 🔑 Approve Key Action on the newest card below within 5m."
+                ),
+                "inline_rows": nav_rows,
+            }
+        return {"ok": False, "mode": "reply", "toast": "Link stage failed", "text": f"⚠️ Could not stage chain link {w_a} → {c_a}: {out[:220]}", "inline_rows": None}
 
     if action == "psw:v2_resign":
         rc, out = _run_captured(
