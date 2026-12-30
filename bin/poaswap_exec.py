@@ -2301,13 +2301,45 @@ def render_sc_takes_progress_card(
             rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
         return "\n".join(lines), rows, False
 
+    from decimal import Decimal
+
     unpaid = sum(1 for t in active if not t.get("broadcast") and t.get("stage") not in ("v2_broadcast", "v2_landed"))
     head_icon = "⚡" if ready else "⏳"
     spend_note = f"0 {active[0].get('asset', 'SOL')} spent yet" if unpaid == len(active) else "payment sent"
     lines = [f"{head_icon} Live POA Buy Progress ({len(active)} active · {spend_note})"]
-    for idx_t, t in enumerate(sorted(active, key=lambda r: int(r.get("created_at") or 0)), 1):
+
+    # Always show 24h settled totals even while stacked orders are still in flight!
+    settled_24h = [t for t in recent_done if t.get("stage") == "fill_submitted"]
+    void_24h = sum(1 for t in recent_done if t.get("stage") == "voided")
+    if settled_24h:
+        s_net = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in settled_24h)
+        s_sol = sum(Decimal(str(t.get("want_amount") or "0")) for t in settled_24h if str(t.get("asset") or "SOL").upper() == "SOL")
+        s_sol_p = f" · {format_asset_human(s_sol)} SOL" if s_sol > 0 else ""
+        lines.append(f"• ✅ Settled (24h): {len(settled_24h)} fill(s) · +{format_poa_human(str(s_net))} POA net{s_sol_p}")
+    if void_24h:
+        lines.append(f"• 🚫 Voided (24h): {void_24h} expired (0 SOL spent)")
+
+    # Group active stacked orders by state so it's instant to see what's paid/releasing vs stuck vs waiting
+    paid_releasing = [t for t in active if t.get("stage") in ("v2_landed", "v2_broadcast", "broadcast_sent")]
+    needs_manual = [t for t in active if t.get("stage") == "v2_landed" and int(t.get("auto_resign_attempts") or 0) >= 3]
+    if len(active) >= 3 and paid_releasing:
+        pr_net = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in paid_releasing)
+        pr_sol = sum(Decimal(str(t.get("want_amount") or "0")) for t in paid_releasing if str(t.get("asset") or "SOL").upper() == "SOL")
+        by_w: Dict[str, int] = {}
+        for t in paid_releasing:
+            wa = str(t.get("taker_wallet") or "?")
+            by_w[wa] = by_w.get(wa, 0) + 1
+        w_str = ", ".join(f"{w}:{c}" for w, c in sorted(by_w.items()))
+        pr_sol_p = f" · {format_asset_human(pr_sol)} SOL" if pr_sol > 0 else ""
+        lines.append(f"• ⏳ Paid — Releasing: {len(paid_releasing)} ({w_str}) · +{format_poa_human(str(pr_net))} POA net{pr_sol_p}")
+    if needs_manual:
+        lines.append(f"• ⚠️ Needs Manual Re-Sign: {len(needs_manual)} paid order(s) (0 extra SOL)")
+
+    max_rows = 8 if len(active) > 8 else len(active)
+    for idx_t, t in enumerate(sorted(active, key=lambda r: int(r.get("created_at") or 0))[:max_rows], 1):
         st = str(t.get("stage") or "?")
         oid = short_id(str(t.get("offer_id") or ""), 6, 4)
+        wa = str(t.get("taker_wallet") or "?")
         poa_s = format_poa_human(t.get("taker_receives_poa"))
         pay_s = f"{t.get('want_amount')} {t.get('asset')}"
         if st == "receipt_ready":
@@ -2316,22 +2348,30 @@ def render_sc_takes_progress_card(
         elif st == "v2_reserved":
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
             ttl_left = max(0, int(t.get("ttl_s") or 900) - age_s)
-            st_lbl = f"v2 reserved — node broadcasting payment ({format_countdown(ttl_left)} window)"
+            st_lbl = f"v2 reserved — broadcasting ({format_countdown(ttl_left)} left)"
         elif st == "v2_broadcast":
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
-            st_lbl = f"📡 v2 payment broadcast {format_countdown(age_s)} ago — awaiting finality (~1–2m)"
+            st_lbl = f"📡 payment broadcast {format_countdown(age_s)} ago (~1–2m)"
         elif st == "v2_landed":
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
-            st_lbl = f"⏳ v2 payment landed ({format_countdown(age_s)}) — node writing attested fill"
+            ra = int(t.get("auto_resign_attempts") or 0)
+            if ra >= 3:
+                st_lbl = f"⚠️ manual re-sign needed (0 extra SOL)"
+            elif ra > 0:
+                st_lbl = f"🔄 auto-resigned #{ra}/3 — awaiting receipt"
+            else:
+                st_lbl = f"⏳ payment landed ({format_countdown(age_s)}) — releasing"
         elif st == "broadcast_sent":
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
-            st_lbl = f"📡 Payment sent {format_countdown(age_s)} ago · typical fill ~{med_fill}"
+            st_lbl = f"📡 payment sent {format_countdown(age_s)} ago (~{med_fill})"
         else:
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
             hold_left = max(0, int(t.get("hold_s") or 1800) - age_s)
-            st_lbl = f"waiting {format_countdown(age_s)} · hold left {format_countdown(hold_left)} · typical sign ~{med_rcpt} (p90 {p90_rcpt})"
+            st_lbl = f"waiting {format_countdown(age_s)} · hold left {format_countdown(hold_left)} · typical sign ~{med_rcpt}"
         slot_s = f" · slot {t['nonce_slot']}" if t.get("nonce_slot") is not None else ""
-        lines.append(f"• #{idx_t} {oid}: {poa_s} POA ({pay_s}{slot_s}) — {st_lbl}")
+        lines.append(f"• #{idx_t} {wa} {oid}: {poa_s} POA ({pay_s}{slot_s}) — {st_lbl}")
+    if len(active) > max_rows:
+        lines.append(f"• …+{len(active) - max_rows} more active order(s) queued.")
 
     if q_active:
         bar = format_progress_bar(int(q_active.get("completed_fills") or 0), int(q_active.get("target_fills") or 1))
@@ -2344,10 +2384,15 @@ def render_sc_takes_progress_card(
             [{"text": "✅ Complete Swap Take", "callback_data": "psw:confirm:sc_take_complete"}, {"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}],
             [{"text": "🔄 Live Status", "callback_data": "psw:live_status"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}],
         ]
+    elif needs_manual:
+        rows = [
+            [{"text": "🔄 Auto-Rescue Stuck Fills", "callback_data": "psw:v2_resign"}, {"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}],
+            [{"text": f"📜 View All Fills ({len(settled_24h)})", "callback_data": "psw:fills_all"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+        ]
     else:
         rows = [
             [{"text": "🔄 Check Now", "callback_data": "psw:takes_poll"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status"}],
-            [{"text": "📊 Book & Price", "callback_data": "psw:book"}],
+            [{"text": "📊 Book & Price", "callback_data": "psw:book"}, {"text": f"📜 View All Fills ({len(settled_24h)})", "callback_data": "psw:fills_all"}] if settled_24h else [{"text": "📊 Book & Price", "callback_data": "psw:book"}],
         ]
     if q_active:
         rows.append([{"text": "⏹️ Stop Wave Queue", "callback_data": "psw:queue_stop"}, {"text": "📋 Queue Status", "callback_data": "psw:queue_status"}])
@@ -3199,6 +3244,8 @@ def resign_sc_take_v2(rec: Dict[str, Any], *, dry_run: bool = False) -> Dict[str
     _, wallet = load_wallet(rec.get("taker_wallet"))
     cid = str(rec.get("chain_id") or _fetch_minepoa_chain_id())
     n_res, _, parents = resolve_tx_params(wallet["address"])
+    if not parents:
+        return {"ok": False, "code": "UPSTREAM_UNAVAILABLE", "offer_id": oid, "error": "Could not fetch chain parent txids from minepoa.com; retry shortly."}
     others = [t for t in list_sc_takes() if str(t.get("offer_id") or "").lower() != oid]
     use_nonce = _next_v2_fill_nonce(wallet["address"], others, n_res)
     signed_fill_v2, fill_id = sign_swap_fill_v2_tx(
@@ -3238,22 +3285,36 @@ def cmd_sc_v2_resign(args: argparse.Namespace) -> int:
     dry_run = bool(getattr(args, "dry_run", False))
     now_s = int(time.time())
     targets: List[Dict[str, Any]] = []
-    for t in list_sc_takes():
+    deferred_per_wallet: Dict[str, int] = {}
+    seen_wallets: set[str] = set()
+    all_takes = sorted(list_sc_takes(), key=lambda x: int(x.get("created_at") or 0))
+    for t in all_takes:
         if int(t.get("swap_version") or 1) != 2:
             continue
         if offer_f:
             if str(t.get("offer_id") or "").lower().startswith(offer_f):
                 targets.append(t)
         elif all_stuck and str(t.get("stage") or "") == "v2_landed":
+            w_key = str(t.get("taker_address") or t.get("taker_wallet") or "")
             pr = poll_sc_take_v2(t, min_interval_s=0)
             if pr.get("status") == "v2_resign_needed" or (now_s - int(t.get("created_at") or now_s) >= 180):
+                # Re-sign at most 1 stuck take per wallet per pass so stacked rescues never collide on nonces
+                if w_key and w_key in seen_wallets:
+                    lbl = str(t.get("taker_wallet") or short_id(w_key, 6, 4))
+                    deferred_per_wallet[lbl] = deferred_per_wallet.get(lbl, 0) + 1
+                    continue
+                if w_key:
+                    seen_wallets.add(w_key)
                 targets.append(t)
     if not targets:
         print(json.dumps({"ok": True, "resigned": 0, "results": [], "note": "No stuck v2_landed takes need re-signing."}, indent=2))
         return 0
     out_rows = [resign_sc_take_v2(t, dry_run=dry_run) for t in targets]
     ok_cnt = sum(1 for r in out_rows if r.get("ok"))
-    print(json.dumps({"ok": ok_cnt == len(out_rows), "dry_run": dry_run, "resigned": ok_cnt, "total": len(out_rows), "results": out_rows}, indent=2))
+    rep: Dict[str, Any] = {"ok": ok_cnt == len(out_rows), "dry_run": dry_run, "resigned": ok_cnt, "total": len(out_rows), "results": out_rows}
+    if deferred_per_wallet:
+        rep["deferred_next_pass"] = deferred_per_wallet
+    print(json.dumps(rep, indent=2))
     return 0 if ok_cnt == len(out_rows) else 2
 
 
@@ -3322,7 +3383,7 @@ def poll_sc_take_v2(rec: Dict[str, Any], *, min_interval_s: int = 15) -> Dict[st
         if c_rc == 404:
             return {
                 "status": "v2_resign_needed",
-                "error": "v2 payment landed without fill receipt (likely nonce collision — run sc-v2-resign; 0 extra SOL).",
+                "error": "Payment landed; fill receipt missing (nonce collision — safe to re-sign, 0 extra SOL)",
                 "take": rec,
             }
     return {"status": new_stage, "take": rec}
@@ -4153,9 +4214,27 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 chain_id=cid,
             )
             c_reg, reg_resp, reg_attempts = _post_swap_v2_intent_with_retries(signed_fill_v2, max_attempts=3)
-            # One clean bad_nonce heal if server tells us next_nonce
+            # Never snap back onto a nonce already held by another unsettled Swap v2 take for this wallet!
             if c_reg in (400, 409) and isinstance(reg_resp, dict) and str(reg_resp.get("code") or "") == "bad_nonce" and reg_resp.get("next_nonce"):
-                use_n_v2 = int(reg_resp["next_nonce"])
+                srv_next = int(reg_resp["next_nonce"])
+                local_next = _next_v2_fill_nonce(wallet["address"], existing_takes, srv_next)
+                if srv_next < local_next:
+                    results.append(
+                        {
+                            "offer_id": oid,
+                            "ok": False,
+                            "swap_version": 2,
+                            "http_status": c_reg,
+                            "code": "NONCE_SLOT_BUSY",
+                            "attempts": reg_attempts,
+                            "error": (
+                                f"Wallet {alias} already has an unsettled Swap v2 order occupying nonce {srv_next}; "
+                                f"wait for it to settle before stacking another order on {alias} (0 extra SOL spent)."
+                            ),
+                        }
+                    )
+                    continue
+                use_n_v2 = srv_next
                 poa_nonce_base = use_n_v2 - i
                 signed_fill_v2, fill_txid_local = sign_swap_fill_v2_tx(
                     wallet["privkey"],
@@ -4221,6 +4300,7 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
                 "last_receipt_poll_ts": 0,
             }
             save_sc_take(rec_v2)
+            existing_takes.append(rec_v2)
             enqueue_swap_watch(
                 offer_id=oid,
                 role="sc_taker",

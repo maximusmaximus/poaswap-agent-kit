@@ -596,18 +596,32 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
             rows.append({"alias": a, "kind": "hosted", "is_default": hidx.get("default") == a, "address": addr, "spendable_poa": format_micros_to_poa(sp_m), "locked_poa": format_micros_to_poa(lk_m), "chains": d.get("chains") or {}})
         _, sw = f_sw.result()
 
-    # Load recent completed Swap fills (last 24h) so balance cards always show traded POA, dest account & tx links
+    # Load recent completed Swap fills & pending releases (last 24h) so balance cards show full stacked status
     recent_fills_summary: Dict[str, Any] = {"count": 0, "total_net_poa": "0", "total_gross_poa": "0", "total_sol": "0", "latest": None}
+    pending_release_summary: Dict[str, Any] = {"count": 0, "total_net_poa": "0", "total_sol": "0"}
     try:
         from decimal import Decimal
         import poaswap_exec as _pse
 
         now_s = int(time.time())
+        all_sc = _pse.list_sc_takes()
         filled_rows = [
-            t for t in _pse.list_sc_takes()
+            t for t in all_sc
             if str(t.get("stage") or "") == "fill_submitted"
             and (now_s - int(t.get("updated_at") or t.get("created_at") or 0)) <= 86400
         ]
+        pend_rows = [
+            t for t in all_sc
+            if str(t.get("stage") or "") in ("v2_landed", "v2_broadcast", "broadcast_sent")
+        ]
+        if pend_rows:
+            p_net = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in pend_rows)
+            p_sol = sum(Decimal(str(t.get("want_amount") or "0")) for t in pend_rows if str(t.get("asset") or "SOL").upper() == "SOL")
+            pending_release_summary = {
+                "count": len(pend_rows),
+                "total_net_poa": format_poa_human(str(p_net)),
+                "total_sol": format_asset_human(p_sol),
+            }
         filled_rows.sort(key=lambda t: int(t.get("updated_at") or t.get("created_at") or 0), reverse=True)
         if filled_rows:
             net_sum = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in filled_rows)
@@ -676,17 +690,21 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
         age_m = cp.get("checkpoint_age_min")
         if age_m is not None and float(age_m) >= 40.0:
             lines.append(f"• Checkpoint lag: {int(round(float(age_m)))}m")
-        if recent_fills_summary.get("count"):
-            lt = recent_fills_summary["latest"] or {}
-            dest_s = f"{lt.get('taker_wallet')} ({short_id(lt.get('taker_address', ''), 6, 4)})" if lt.get("taker_address") else str(lt.get("taker_wallet") or "?")
-            lines.append(f"\nRecent Swap Fills (24h · {recent_fills_summary['count']} fill(s)):")
-            sol_part = f" · {recent_fills_summary['total_sol']} SOL" if float(recent_fills_summary.get("total_sol") or 0) > 0 else ""
-            lines.append(f"• Total Received: +{recent_fills_summary['total_net_poa']} POA net ({recent_fills_summary['total_gross_poa']} gross{sol_part})")
-            lines.append(f"• Last Fill -> {dest_s}: +{lt.get('taker_receives_poa')} POA ({lt.get('want_amount')} {lt.get('asset')})")
-            if lt.get("poascan_url"):
-                lines.append(f"  · PoA TX: {short_id(lt['fill_txid'], 6, 4)} · {lt['poascan_url']}")
-            if lt.get("solscan_url"):
-                lines.append(f"  · Pay TX: {short_id(lt['sol_ref'], 6, 4)} · {lt['solscan_url']}")
+        if recent_fills_summary.get("count") or pending_release_summary.get("count"):
+            if recent_fills_summary.get("count"):
+                lt = recent_fills_summary["latest"] or {}
+                dest_s = f"{lt.get('taker_wallet')} ({short_id(lt.get('taker_address', ''), 6, 4)})" if lt.get("taker_address") else str(lt.get("taker_wallet") or "?")
+                lines.append(f"\nRecent Swap Fills (24h · {recent_fills_summary['count']} fill(s)):")
+                sol_part = f" · {recent_fills_summary['total_sol']} SOL" if float(recent_fills_summary.get("total_sol") or 0) > 0 else ""
+                lines.append(f"• Total Received: +{recent_fills_summary['total_net_poa']} POA net ({recent_fills_summary['total_gross_poa']} gross{sol_part})")
+                lines.append(f"• Last Fill -> {dest_s}: +{lt.get('taker_receives_poa')} POA ({lt.get('want_amount')} {lt.get('asset')})")
+                if lt.get("poascan_url"):
+                    lines.append(f"  · PoA TX: {short_id(lt['fill_txid'], 6, 4)} · {lt['poascan_url']}")
+                if lt.get("solscan_url"):
+                    lines.append(f"  · Pay TX: {short_id(lt['sol_ref'], 6, 4)} · {lt['solscan_url']}")
+            if pending_release_summary.get("count"):
+                ps_part = f" · {pending_release_summary['total_sol']} SOL paid" if float(pending_release_summary.get("total_sol") or 0) > 0 else ""
+                lines.append(f"• ⏳ Pending Release: {pending_release_summary['count']} order(s) · +{pending_release_summary['total_net_poa']} POA net{ps_part}")
         if crypto_summary:
             def _cw_rank(cw: Dict[str, Any]) -> Tuple[int, int, str]:
                 b = cw.get("balances") or {}
@@ -713,7 +731,7 @@ def cmd_portfolio(args: argparse.Namespace) -> int:
             lines.append("• Vault empty — tap 🔑 Keys & Venice to generate or pull local Pi wallets.")
         print("\n".join(lines))
         return 0
-    print(json.dumps({"ok": True, "total_live_spendable_poa": format_micros_to_poa(total_live), "total_spendable_poa": format_micros_to_poa(total_live), "total_checkpointed_poa": format_micros_to_poa(total_eff), "total_vesting_locked_poa": format_micros_to_poa(total_vesting), "recent_fills": recent_fills_summary, "wallets": rows, "crypto_wallets": crypto_summary}, indent=2))
+    print(json.dumps({"ok": True, "total_live_spendable_poa": format_micros_to_poa(total_live), "total_spendable_poa": format_micros_to_poa(total_live), "total_checkpointed_poa": format_micros_to_poa(total_eff), "total_vesting_locked_poa": format_micros_to_poa(total_vesting), "recent_fills": recent_fills_summary, "pending_release": pending_release_summary, "wallets": rows, "crypto_wallets": crypto_summary}, indent=2))
     return 0
 
 

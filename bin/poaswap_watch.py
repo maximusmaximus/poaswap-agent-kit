@@ -248,6 +248,7 @@ def process_swaps(q: Dict[str, Any]) -> Dict[str, Any]:
     live_map = _fetch_live_swaps_map()
     retired = 0
     newly_expired: List[Dict[str, Any]] = []
+    newly_filled_swaps: List[Dict[str, Any]] = []
 
     for key in due_keys:
         sw = swaps[key]
@@ -302,7 +303,14 @@ def process_swaps(q: Dict[str, Any]) -> Dict[str, Any]:
             low = stage.lower()
             if any(term in low for term in TERMINAL_SWAP_STAGES):
                 if "fill" in low or "release" in low:
-                    notify_process_completed(f"Swap {stage}", summary=f"{short_id(oid, 6, 4)} · {format_poa_human(sw.get('poa_amount'))} POA")
+                    newly_filled_swaps.append({
+                        "offer_id": oid,
+                        "role": role,
+                        "wallet": sw.get("account_alias") or "?",
+                        "stage": stage,
+                        "poa_amount": (live_offer or {}).get("poa_locked") or sw.get("poa_amount") or "0",
+                        "want_summary": sw.get("want_summary") or "",
+                    })
                 elif role == "maker" and "expir" in low:
                     newly_expired.append({
                         "offer_id": oid,
@@ -321,6 +329,31 @@ def process_swaps(q: Dict[str, Any]) -> Dict[str, Any]:
         sw["poll_interval_s"] = iv
         sw["next_poll_ts"] = now_s + iv
         sw["updated_at"] = now_s
+
+    if newly_filled_swaps:
+        if len(newly_filled_swaps) == 1:
+            it = newly_filled_swaps[0]
+            notify_process_completed(
+                f"Swap {it['stage']}",
+                summary=f"{short_id(it['offer_id'], 6, 4)} ({it['wallet']}) · {format_poa_human(it['poa_amount'])} POA",
+            )
+        else:
+            tot_m = 0
+            for it in newly_filled_swaps:
+                try:
+                    tot_m += parse_poa_to_micros(str(it["poa_amount"]), allow_zero=True)
+                except Exception:
+                    pass
+            lines_f = [
+                f"✅ {len(newly_filled_swaps)} Stacked Swap Order(s) Settled",
+                f"• Total: {format_poa_human(format_micros_to_poa(tot_m))} POA",
+            ]
+            for it in newly_filled_swaps[:10]:
+                ws = f" ({it['want_summary']})" if it.get("want_summary") else ""
+                lines_f.append(f"• {it['wallet']} {short_id(it['offer_id'], 6, 4)}: {format_poa_human(it['poa_amount'])} POA{ws}")
+            if len(newly_filled_swaps) > 10:
+                lines_f.append(f"• …+{len(newly_filled_swaps) - 10} more")
+            send_preset("live-status", text="\n".join(lines_f))
 
     if newly_expired:
         tot_m = 0
@@ -358,6 +391,7 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
         maybe_prompt_next_buy_wave,
         poll_sc_take_receipt,
         poll_sc_take_v2,
+        resign_sc_take_v2,
         save_buy_queue,
         save_sc_take,
         upsert_sc_takes_progress_card,
@@ -408,10 +442,16 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
         return {"checked": 0, "receipt_ready": 0, "voided": 0, **({"healed": heal_rep} if heal_rep.get("healed") else {})}
     checked = 0
     newly_ready: List[Dict[str, Any]] = []
+    newly_filled_v2: List[Dict[str, Any]] = []
+    newly_voided_v2: List[Dict[str, Any]] = []
+    manual_resign_needed: List[Dict[str, Any]] = []
+    auto_resigned_wallets: set[str] = set()
+    auto_resigned_count = 0
     voided = 0
     swaps = q.get("swaps") or {}
+    now_s = int(time.time())
 
-    for t in takes:
+    for t in sorted(takes, key=lambda x: int(x.get("created_at") or 0)):
         st = str(t.get("stage") or "")
         oid = str(t.get("offer_id") or "").lower()
         if st in ("fill_submitted", "voided"):
@@ -429,55 +469,39 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
             if st2 == "fill_submitted" and not t.get("v2_filled_notified"):
                 t["v2_filled_notified"] = True
                 save_sc_take(t)
-                dest_alias = str(t.get("taker_wallet") or "?")
-                dest_addr = str(t.get("taker_address") or "")
-                dest_lbl = f"{dest_alias} ({short_id(dest_addr, 6, 4)})" if dest_addr else dest_alias
-                fill_id = str(t.get("fill_txid") or "")
-                sol_ref = str(t.get("ref") or "")
-                live_bal_line = ""
-                if dest_addr:
-                    try:
-                        c_ac, ac_d, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/account/{dest_addr}", timeout=6.0)
-                        if c_ac == 200 and isinstance(ac_d, dict) and ac_d.get("spendable") is not None:
-                            live_bal_line = f"\n• Live Balance ({dest_alias}): {format_poa_human(ac_d['spendable'])} POA"
-                    except Exception:
-                        pass
-                tx_lines = ""
-                if fill_id:
-                    tx_lines += f"\n• PoA TX: {short_id(fill_id, 6, 4)} · https://poascan.io/tx/{fill_id}"
-                if sol_ref and str(t.get("chain") or "solana").lower() == "solana":
-                    tx_lines += f"\n• SOL TX: {short_id(sol_ref, 6, 4)} · https://solscan.io/tx/{sol_ref}"
-                send_preset(
-                    "live-status",
-                    text=(
-                        f"✅ Swap v2 Fill Complete ({short_id(oid, 6, 4)})\n"
-                        f"• Received: +{format_poa_human(t.get('taker_receives_poa'))} POA net ({t.get('want_amount')} {t.get('asset')})\n"
-                        f"• Sent To: {dest_lbl}"
-                        f"{live_bal_line}"
-                        f"{tx_lines}"
-                    ),
-                )
+                newly_filled_v2.append(t)
             elif st2 == "voided" and not t.get("voided_notified"):
                 t["voided_notified"] = True
                 save_sc_take(t)
                 voided += 1
-                send_preset(
-                    "retry-safe",
-                    text=(
-                        f"🚫 Swap v2 Take Ended ({short_id(oid, 6, 4)}) — 0 {t.get('asset', 'SOL')} spent.\n"
-                        f"• Payment never landed ({t.get('why') or 'expired'}); offer released."
-                    ),
-                )
-            elif st2 == "v2_resign_needed" and not t.get("v2_resign_notified"):
-                t["v2_resign_notified"] = True
-                save_sc_take(t)
-                send_preset(
-                    "needs-direction",
-                    text=(
-                        f"⚠️ Swap v2 Fill Needs Re-Sign ({short_id(oid, 6, 4)})\n"
-                        f"• {pr2.get('error') or 'Permanent fill error'} — payment tracked safely."
-                    ),
-                )
+                newly_voided_v2.append(t)
+            elif st2 == "v2_resign_needed":
+                w_key = str(t.get("taker_address") or t.get("taker_wallet") or "")
+                attempts = int(t.get("auto_resign_attempts") or 0)
+                last_try = int(t.get("last_auto_resign_ts") or 0)
+                if attempts < 3:
+                    # Auto-heal silently (0 extra SOL, 1 per wallet per tick, 180s cooldown)
+                    if w_key in auto_resigned_wallets or (last_try and now_s - last_try < 180):
+                        continue
+                    r_auto = resign_sc_take_v2(t, dry_run=False)
+                    t["auto_resign_attempts"] = attempts + 1
+                    t["last_auto_resign_ts"] = now_s
+                    if r_auto.get("ok"):
+                        t["v2_resign_notified"] = False
+                        save_sc_take(t)
+                        if w_key:
+                            auto_resigned_wallets.add(w_key)
+                        auto_resigned_count += 1
+                        continue
+                    t["last_auto_resign_error"] = str(r_auto.get("error") or r_auto.get("code") or "resign failed")[:180]
+                    save_sc_take(t)
+                    if t["auto_resign_attempts"] < 3:
+                        continue
+                if not t.get("v2_resign_notified"):
+                    t["v2_resign_notified"] = True
+                    save_sc_take(t)
+                    err_clean = str(t.get("last_auto_resign_error") or pr2.get("error") or "fill receipt missing").strip().rstrip(".")
+                    manual_resign_needed.append({"take": t, "reason": err_clean})
             continue
         if st != "awaiting_receipt":
             continue
@@ -508,10 +532,126 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
                 ],
             )
 
+    if newly_filled_v2:
+        from decimal import Decimal
+
+        bal_cache: Dict[str, str] = {}
+        for t in newly_filled_v2:
+            da = str(t.get("taker_address") or "")
+            if da and da not in bal_cache:
+                try:
+                    c_ac, ac_d, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/account/{da}", timeout=6.0)
+                    if c_ac == 200 and isinstance(ac_d, dict) and ac_d.get("spendable") is not None:
+                        bal_cache[da] = format_poa_human(ac_d["spendable"])
+                except Exception:
+                    pass
+        if len(newly_filled_v2) == 1:
+            t = newly_filled_v2[0]
+            oid_f = str(t.get("offer_id") or "").lower()
+            dest_alias = str(t.get("taker_wallet") or "?")
+            dest_addr = str(t.get("taker_address") or "")
+            dest_lbl = f"{dest_alias} ({short_id(dest_addr, 6, 4)})" if dest_addr else dest_alias
+            fill_id = str(t.get("fill_txid") or "")
+            sol_ref = str(t.get("ref") or "")
+            live_bal_line = f"\n• Live Balance ({dest_alias}): {bal_cache[dest_addr]} POA" if dest_addr in bal_cache else ""
+            tx_lines = ""
+            if fill_id:
+                tx_lines += f"\n• PoA TX: {short_id(fill_id, 6, 4)} · https://poascan.io/tx/{fill_id}"
+            if sol_ref and str(t.get("chain") or "solana").lower() == "solana":
+                tx_lines += f"\n• SOL TX: {short_id(sol_ref, 6, 4)} · https://solscan.io/tx/{sol_ref}"
+            send_preset(
+                "live-status",
+                text=(
+                    f"✅ Swap v2 Fill Complete ({short_id(oid_f, 6, 4)})\n"
+                    f"• Received: +{format_poa_human(t.get('taker_receives_poa'))} POA net ({t.get('want_amount')} {t.get('asset')})\n"
+                    f"• Sent To: {dest_lbl}"
+                    f"{live_bal_line}"
+                    f"{tx_lines}"
+                ),
+            )
+        else:
+            net_sum = sum(Decimal(str(t.get("taker_receives_poa") or "0")) for t in newly_filled_v2)
+            sol_sum = sum(Decimal(str(t.get("want_amount") or "0")) for t in newly_filled_v2 if str(t.get("asset") or "SOL").upper() == "SOL")
+            sol_p = f" ({format_poa_human(str(sol_sum))} SOL)" if sol_sum > 0 else ""
+            lines_v2 = [
+                f"✅ {len(newly_filled_v2)} Stacked Swap v2 Fills Complete",
+                f"• Total Received: +{format_poa_human(str(net_sum))} POA net{sol_p}",
+            ]
+            seen_b: set[str] = set()
+            for t in newly_filled_v2[:8]:
+                oid_f = str(t.get("offer_id") or "").lower()
+                wa = str(t.get("taker_wallet") or "?")
+                da = str(t.get("taker_address") or "")
+                blk = f"• {wa} {short_id(oid_f, 6, 4)}: +{format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')})"
+                if t.get("fill_txid"):
+                    blk += f"\n   · PoA TX: {short_id(t['fill_txid'], 6, 4)} · https://poascan.io/tx/{t['fill_txid']}"
+                if da and da in bal_cache and wa not in seen_b:
+                    seen_b.add(wa)
+                    blk += f"\n   · Live Balance ({wa}): {bal_cache[da]} POA"
+                lines_v2.append(blk)
+            if len(newly_filled_v2) > 8:
+                lines_v2.append(f"• …+{len(newly_filled_v2) - 8} more (tap 📜 View All Fills)")
+            send_inline(
+                "\n".join(lines_v2)[:3750],
+                [
+                    [{"text": "📜 View All Fills", "callback_data": "psw:fills_all"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+                    [{"text": "🔄 Live Status", "callback_data": "psw:live_status"}],
+                ],
+            )
+
+    if newly_voided_v2:
+        if len(newly_voided_v2) == 1:
+            t = newly_voided_v2[0]
+            oid_v = str(t.get("offer_id") or "").lower()
+            send_preset(
+                "retry-safe",
+                text=(
+                    f"🚫 Swap v2 Order Expired ({short_id(oid_v, 6, 4)}) — 0 {t.get('asset', 'SOL')} spent\n"
+                    f"• {t.get('why') or 'Payment never landed'}; offer released."
+                ),
+            )
+        else:
+            lines_vd = [
+                f"🚫 {len(newly_voided_v2)} Swap v2 Order(s) Expired — 0 SOL spent",
+                "• Payments never landed; all offers released cleanly:",
+            ]
+            for t in newly_voided_v2[:8]:
+                lines_vd.append(f"• {t.get('taker_wallet') or '?'} {short_id(str(t.get('offer_id') or ''), 6, 4)}: {format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')})")
+            if len(newly_voided_v2) > 8:
+                lines_vd.append(f"• …+{len(newly_voided_v2) - 8} more")
+            send_preset("retry-safe", text="\n".join(lines_vd))
+
+    if manual_resign_needed:
+        from decimal import Decimal
+
+        r_net = sum(Decimal(str(x["take"].get("taker_receives_poa") or "0")) for x in manual_resign_needed)
+        r_sol = sum(Decimal(str(x["take"].get("want_amount") or "0")) for x in manual_resign_needed if str(x["take"].get("asset") or "SOL").upper() == "SOL")
+        r_sol_p = f" · {format_poa_human(str(r_sol))} SOL paid" if r_sol > 0 else ""
+        lines_mr = [
+            f"⚠️ {len(manual_resign_needed)} Paid Swap v2 Order(s) Need Manual Re-Sign",
+            f"• At risk: 0 extra SOL (auto-resign tried 3×) · +{format_poa_human(str(r_net))} POA net{r_sol_p}",
+        ]
+        for x in manual_resign_needed[:8]:
+            t = x["take"]
+            lines_mr.append(
+                f"• {t.get('taker_wallet') or '?'} {short_id(str(t.get('offer_id') or ''), 6, 4)}: "
+                f"+{format_poa_human(t.get('taker_receives_poa'))} POA ({t.get('want_amount')} {t.get('asset')}) — {x['reason']}"
+            )
+        if len(manual_resign_needed) > 8:
+            lines_mr.append(f"• …+{len(manual_resign_needed) - 8} more")
+        lines_mr.append("• Tap 🔄 Auto-Rescue Stuck Fills below to retry safely (0 extra SOL).")
+        send_inline(
+            "\n".join(lines_mr)[:3750],
+            [
+                [{"text": "🔄 Auto-Rescue Stuck Fills", "callback_data": "psw:v2_resign"}, {"text": "🔄 Live Status", "callback_data": "psw:live_status"}],
+                [{"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}],
+            ],
+        )
+
     if newly_ready:
         _stage_sc_complete_pointer(newly_ready, ttl_s=1800)
 
-    if checked > 0 or newly_ready or voided > 0:
+    if checked > 0 or newly_ready or voided > 0 or auto_resigned_count > 0:
         upsert_sc_takes_progress_card(increment_check=(checked > 0), silent=True)
 
     if newly_ready:
@@ -529,7 +669,14 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
     if q_doc and q_doc.get("active") and not newly_ready:
         wave_res = maybe_prompt_next_buy_wave(completed_delta=0, notify=True, force_stage=(voided > 0))
 
-    rep_out: Dict[str, Any] = {"checked": checked, "receipt_ready": len(newly_ready), "voided": voided}
+    rep_out: Dict[str, Any] = {
+        "checked": checked,
+        "receipt_ready": len(newly_ready),
+        "v2_filled": len(newly_filled_v2),
+        "auto_resigned": auto_resigned_count,
+        "manual_resign": len(manual_resign_needed),
+        "voided": voided,
+    }
     if wave_res:
         rep_out["wave_queue"] = wave_res
     return rep_out

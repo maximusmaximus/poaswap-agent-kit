@@ -1002,6 +1002,95 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertIn("Approval Card Sent Below", r2["text"])
         self.assertIn("Replaced unapproved card: k01", r2["text"])
 
+    def test_stacked_order_consolidation_and_silent_auto_resign(self):
+        import poaswap_watch
+
+        addr1 = "poa1FC8eoCaWNL6tYj8UXvv8k2QwMmT3HE1pFYCKQrQChguJ"
+        addr3 = "poa1CgUKXbGPibjxYUdmNLaYnKn3h77azTBmPpYFrsGC7Jrh"
+        now_s = int(time.time())
+
+        rec_p = {"offer_id": "182ea1" + "a" * 58, "taker_wallet": "k04", "chain": "solana", "ref": "sig1", "raw_b64": "AAAA"}
+        with (
+            mock.patch.object(poaswap_exec, "load_wallet", return_value=("k04", {"address": addr3, "privkey": b"\x01" * 32})),
+            mock.patch.object(poaswap_exec, "resolve_tx_params", return_value=(112, now_s, [])),
+        ):
+            rp = poaswap_exec.resign_sc_take_v2(rec_p)
+        self.assertFalse(rp["ok"])
+        self.assertEqual(rp["code"], "UPSTREAM_UNAVAILABLE")
+
+        t_fill_1 = {"offer_id": "aa" + "1" * 62, "stage": "v2_landed", "taker_wallet": "k01", "taker_address": addr1, "taker_receives_poa": "37620000.000000", "want_amount": "0.0836", "asset": "SOL", "chain": "solana", "fill_txid": "f1" + "0" * 62, "ref": "r1", "created_at": now_s - 500}
+        t_fill_2 = {"offer_id": "bb" + "2" * 62, "stage": "v2_landed", "taker_wallet": "k03", "taker_address": addr3, "taker_receives_poa": "38610000.000000", "want_amount": "0.0858", "asset": "SOL", "chain": "solana", "fill_txid": "f2" + "0" * 62, "ref": "r2", "created_at": now_s - 490}
+        t_auto_1 = {"offer_id": "cc" + "3" * 62, "stage": "v2_landed", "taker_wallet": "k03", "taker_address": addr3, "taker_receives_poa": "36630000.000000", "want_amount": "0.0814", "asset": "SOL", "chain": "solana", "ref": "r3", "auto_resign_attempts": 0, "created_at": now_s - 480}
+        t_auto_2 = {"offer_id": "dd" + "4" * 62, "stage": "v2_landed", "taker_wallet": "k03", "taker_address": addr3, "taker_receives_poa": "990000.000000", "want_amount": "0.0028", "asset": "SOL", "chain": "solana", "ref": "r4", "auto_resign_attempts": 0, "created_at": now_s - 470}
+        t_man_1 = {"offer_id": "ee" + "5" * 62, "stage": "v2_landed", "taker_wallet": "k01", "taker_address": addr1, "taker_receives_poa": "99000000.000000", "want_amount": "0.23", "asset": "SOL", "chain": "solana", "ref": "r5", "auto_resign_attempts": 3, "created_at": now_s - 900}
+
+        def _fake_poll(rec, min_interval_s=15):
+            oid = rec["offer_id"]
+            if oid.startswith(("aa", "bb")):
+                rec["stage"] = "fill_submitted"
+                return {"status": "fill_submitted", "fill_txid": rec["fill_txid"], "take": rec}
+            return {"status": "v2_resign_needed", "error": "Payment landed; fill receipt missing (nonce collision — safe to re-sign, 0 extra SOL)", "take": rec}
+
+        inline_sent = []
+        presets_sent = []
+        with (
+            mock.patch.object(poaswap_exec, "list_sc_takes", return_value=[t_fill_1, t_fill_2, t_auto_1, t_auto_2, t_man_1]),
+            mock.patch.object(poaswap_exec, "poll_sc_take_v2", side_effect=_fake_poll),
+            mock.patch.object(poaswap_exec, "resign_sc_take_v2", return_value={"ok": True, "nonce": 97}) as m_resign,
+            mock.patch.object(poaswap_exec, "save_sc_take"),
+            mock.patch.object(poaswap_exec, "upsert_sc_takes_progress_card"),
+            mock.patch.object(poaswap_exec, "load_buy_queue", return_value={}),
+            mock.patch.object(poaswap_watch, "heal_stale_approvals_and_queue", return_value={"healed": False}),
+            mock.patch.object(poaswap_watch, "http_request_json", return_value=(200, {"spendable": "500000000.000000"}, {})),
+            mock.patch.object(poaswap_watch, "send_inline", side_effect=lambda txt, rows: inline_sent.append((txt, rows)) or {"ok": True}),
+            mock.patch.object(poaswap_watch, "send_preset", side_effect=lambda p, text="": presets_sent.append((p, text)) or {"ok": True}),
+        ):
+            rep = poaswap_watch.process_sc_takes({"swaps": {}})
+
+        self.assertEqual(m_resign.call_count, 1)
+        self.assertEqual(rep["auto_resigned"], 1)
+        self.assertEqual(rep["v2_filled"], 2)
+        self.assertEqual(rep["manual_resign"], 1)
+        self.assertEqual(len(presets_sent), 0)
+        self.assertEqual(len(inline_sent), 2)
+        self.assertIn("2 Stacked Swap v2 Fills Complete", inline_sent[0][0])
+        self.assertIn("76,230,000 POA net", inline_sent[0][0])
+        self.assertIn("1 Paid Swap v2 Order(s) Need Manual Re-Sign", inline_sent[1][0])
+        self.assertNotIn("run sc-v2-resign", inline_sent[1][0])
+        self.assertNotIn(". —", inline_sent[1][0])
+
+        ptxt, prows, has_act = poaswap_exec.render_sc_takes_progress_card(
+            [
+                {"offer_id": "11" + "a" * 62, "stage": "fill_submitted", "taker_wallet": "k01", "taker_receives_poa": "37620000.000000", "want_amount": "0.0836", "asset": "SOL", "updated_at": now_s - 60},
+                t_auto_1, t_auto_2, t_man_1,
+            ],
+            now_ts=now_s,
+        )
+        self.assertTrue(has_act)
+        self.assertIn("Settled (24h): 1 fill(s)", ptxt)
+        self.assertIn("Paid — Releasing: 3", ptxt)
+        self.assertIn("Needs Manual Re-Sign: 1", ptxt)
+        self.assertIn("psw:v2_resign", [b["callback_data"] for r in prows for b in r])
+
+        q_sw = {
+            "swaps": {
+                "s1": {"offer_id": "1" * 64, "role": "maker", "account_alias": "k05", "poa_amount": "1000000", "want_summary": "0.003 SOL", "last_stage": "open", "next_poll_ts": 0},
+                "s2": {"offer_id": "2" * 64, "role": "maker", "account_alias": "k06", "poa_amount": "2000000", "want_summary": "0.006 SOL", "last_stage": "open", "next_poll_ts": 0},
+            }
+        }
+        sw_sent = []
+        with (
+            mock.patch.object(poaswap_watch, "_fetch_live_swaps_map", return_value={"1" * 64: {"state": "filled", "poa_locked": "1000000"}, "2" * 64: {"state": "filled", "poa_locked": "2000000"}}),
+            mock.patch.object(poaswap_watch, "send_preset", side_effect=lambda p, text="": sw_sent.append((p, text)) or {"ok": True}),
+            mock.patch.object(poaswap_watch, "notify_process_completed") as m_npc,
+        ):
+            r_sw = poaswap_watch.process_swaps(q_sw)
+        self.assertEqual(r_sw["retired"], 2)
+        m_npc.assert_not_called()
+        self.assertEqual(len(sw_sent), 1)
+        self.assertIn("2 Stacked Swap Order(s) Settled", sw_sent[0][1])
+        self.assertIn("3,000,000 POA", sw_sent[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()
