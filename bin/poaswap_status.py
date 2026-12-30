@@ -46,6 +46,7 @@ OP_LABELS: Dict[str, str] = {
     "sc_cancels_batch": "Batch cancel expired offers",
     "poaswap_intent_post": "Post Buy Intent (RFQ)",
     "sol_nonce_init": "Initialize Solana nonce slot",
+    "sol_transfer": "Send SOL transfer",
 }
 
 OP_CONFIRM_HINT: Dict[str, str] = {
@@ -58,6 +59,7 @@ OP_CONFIRM_HINT: Dict[str, str] = {
     "sc_cancels_batch": "batch",
     "poaswap_intent_post": "key",
     "sol_nonce_init": "crypto",
+    "sol_transfer": "crypto",
 }
 
 

@@ -38,8 +38,8 @@ POST_MUTATION_COOLDOWN_S = 2.0
 HEARTBEAT_INTERVAL_S = 5.0
 CONFIRM_MAX_RETRIES = 3
 CONFIRM_RETRY_BACKOFFS: Tuple[float, ...] = (2.0, 4.0)
-_NON_RETRYABLE_BROADCAST_OPS = frozenset({"sc_take_complete", "sol_nonce_init"})
-_MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_", "psw:restage_wave", "psw:heal_queue")
+_NON_RETRYABLE_BROADCAST_OPS = frozenset({"sc_take_complete", "sol_nonce_init", "sol_transfer"})
+_MUTATING_PREFIXES = ("psw:confirm:", "psw:cancel", "psw:queue_start:", "psw:queue_stop", "psw:stage_", "psw:restage_wave", "psw:heal_queue", "psw:topup:", "psw:link_chain:")
 
 # Chat-wide concurrency lock: prevents tapping ANY other button in the same chat while running.
 _CHAT_IN_FLIGHT: Dict[str, Dict[str, Any]] = {}
@@ -170,7 +170,7 @@ def _resolve_confirm_op(hint: str) -> Optional[str]:
         return ops[-1]
     hint_map = {
         "swap": ("sc_swap_take", "sc_swap_offer", "sc_take_complete"),
-        "crypto": ("sol_nonce_init",),
+        "crypto": ("sol_nonce_init", "sol_transfer"),
         "batch": ("sc_cancels_batch", "sc_offers_batch", "sc_chains_batch"),
         "key": ("poaswap_intent_post", "sc_chains_update"),
         "spend": ("sc_swap_offer", "sc_swap_take"),
@@ -212,6 +212,11 @@ def _describe_action(action: str) -> Dict[str, Any]:
                 "Setting Up Solana Nonce",
                 "⏳ Initializing Solana nonce...",
                 "⏳ Initializing Solana durable nonce slot(s) on-chain (~10–25s). Buttons are locked; please wait...",
+            ),
+            "sol_transfer": (
+                "Sending SOL",
+                "⏳ Broadcasting SOL transfer...",
+                "⏳ Broadcasting approved SOL transfer & waiting for confirmation (~5–25s). Buttons are locked; please wait...",
             ),
             "poaswap_intent_post": (
                 "Publishing Buy Intent",
@@ -368,6 +373,20 @@ def _describe_action(action: str) -> Dict[str, Any]:
             "short": "Drafting Buy Intent",
             "pill": "⏳ Drafting Buy Intent...",
             "working": "⏳ Fetching fresh Buy Intent (RFQ) draft from poaswap.io (0 funds locked)...",
+            "mutating": True,
+        }
+    if action.startswith("psw:topup:"):
+        return {
+            "short": "Staging SOL Top-Up",
+            "pill": "⏳ Staging SOL top-up...",
+            "working": "⏳ Checking balances & staging SOL transfer approval card (0 SOL spent yet)...",
+            "mutating": True,
+        }
+    if action.startswith("psw:link_chain:"):
+        return {
+            "short": "Staging Chain Link",
+            "pill": "⏳ Staging chain-link update...",
+            "working": "⏳ Signing poa-owns proof & staging verified chain-link approval (0 funds spent)...",
             "mutating": True,
         }
     return {
@@ -599,6 +618,10 @@ def _execute_psw_action(
             done_txt = f"✅ Completed ({ts}) — Payment broadcast & {comp}/{tot} POA swap fill(s) submitted!\n• Next: Watcher tracks settlement automatically."
         elif op == "sol_nonce_init":
             done_txt = f"✅ Done ({ts}) — Solana durable nonce slot(s) initialized on-chain.\n• Next: Tap ⚡ Buy Best 2 POA below."
+        elif op == "sol_transfer":
+            sol_url = str(parsed.get("solscan_url") or "")
+            st_tx = str(parsed.get("status") or "submitted")
+            done_txt = f"✅ Sent ({ts}) — SOL transfer {st_tx}!" + (f"\n• {sol_url}" if sol_url else "") + "\n• Next: Tap ⚡ Buy Best 2 POA below."
         elif op == "poaswap_intent_post":
             done_txt = f"✅ Published ({ts}) — Signed Buy Intent (RFQ) published on poaswap.io (0 funds locked).\n• Next: Active sellers can now fill your intent."
         elif op == "sc_cancels_batch":
@@ -614,7 +637,7 @@ def _execute_psw_action(
             done_txt = label_map.get(op, f"✅ Approved & executed ({ts}).")
 
         next_rows = None
-        if op == "sol_nonce_init":
+        if op in ("sol_nonce_init", "sol_transfer"):
             next_rows = [[{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "💳 Wallet Balances", "callback_data": "psw:balances"}]]
         elif op in ("sc_take_complete", "sc_cancels_batch"):
             next_rows = [[{"text": "⚡ Buy Next 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "🪙 POA Balances", "callback_data": "psw:portfolio"}]]
@@ -894,6 +917,37 @@ def _execute_psw_action(
     if action == "psw:queue_status":
         txt, rows = poaswap_exec.render_buy_queue_card(poaswap_exec.load_buy_queue(), poaswap_exec.list_sc_takes())
         return {"ok": True, "mode": "reply", "toast": "Queue status", "text": txt, "inline_rows": rows}
+
+    if action.startswith("psw:topup:"):
+        import poaswap_wallet
+        parts = action.split(":")
+        if len(parts) < 5:
+            return {"ok": False, "mode": "reply", "toast": "Invalid top-up", "text": "⚠️ Missing top-up arguments (0 funds spent).", "inline_rows": None}
+        from_a, to_a, amt_s = parts[2].strip(), parts[3].strip(), parts[4].strip()
+        rc, out = _run_captured(
+            poaswap_wallet.cmd_send_sol,
+            argparse.Namespace(from_alias=from_a, to=to_a, amount=amt_s, dry_run=True, confirm=None, notify=True),
+        )
+        if rc == 0:
+            return {"ok": True, "mode": "restore", "toast": "◎ Top-up staged — approve below!", "status_note": f"◎ Staged {amt_s} SOL {from_a} -> {to_a} below ({_now_hms()})."}
+        return {"ok": False, "mode": "reply", "toast": "Top-up stage failed", "text": f"⚠️ Could not stage SOL top-up: {out[:220]}", "inline_rows": None}
+
+    if action.startswith("psw:link_chain:"):
+        parts = action.split(":")
+        if len(parts) < 4:
+            return {"ok": False, "mode": "reply", "toast": "Invalid link", "text": "⚠️ Missing wallet/crypto alias (0 funds spent).", "inline_rows": None}
+        w_a, c_a = parts[2].strip(), parts[3].strip()
+        rc, out = _run_captured(
+            poaswap_exec.cmd_sc_chains_update,
+            argparse.Namespace(
+                wallet=w_a, crypto_wallet=c_a, chain=None, chains_json=None,
+                proofs_json=None, allow_unverified=False, nonce=None,
+                dry_run=True, confirm=None, notify=True,
+            ),
+        )
+        if rc == 0:
+            return {"ok": True, "mode": "restore", "toast": "🔗 Chain link staged below!", "status_note": f"🔗 Staged verified chain link {w_a} -> {c_a} below ({_now_hms()})."}
+        return {"ok": False, "mode": "reply", "toast": "Link stage failed", "text": f"⚠️ Could not stage chain link {w_a} -> {c_a}: {out[:220]}", "inline_rows": None}
 
     if action == "psw:stage_cancels":
         rc, out = _run_captured(

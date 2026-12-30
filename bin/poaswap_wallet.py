@@ -761,6 +761,23 @@ def cmd_send_sol(args: argparse.Namespace) -> int:
         have = int(bal.get("lamports", 0))
         ok_bal = have >= lamports + 5000
         tok = mint_token(binding, summary=f"Send {format_asset_human(sol_dec)} SOL from {doc['label']} to {to_lbl}") if ok_bal else None
+        if tok:
+            now_s = int(time.time())
+            _atomic_write(
+                get_state_dir() / "pending_sol_transfer.json",
+                {
+                    "op": "sol_transfer",
+                    "from_alias": alias,
+                    "to": to_addr,
+                    "to_label": to_lbl,
+                    "amount": format_asset_human(sol_dec),
+                    "summary": f"Send {format_asset_human(sol_dec)} SOL from {alias} to {to_lbl}",
+                    "confirm_token": tok["confirm_token"],
+                    "ready": 1,
+                    "created_at": now_s,
+                    "expires_at": int(tok["expires_at"]),
+                },
+            )
         out = {
             "ok": ok_bal,
             "dry_run": True,
@@ -797,6 +814,10 @@ def cmd_send_sol(args: argparse.Namespace) -> int:
     if not ok:
         print(json.dumps({"ok": False, "code": code, "error": msg}, indent=2))
         return 2
+    try:
+        (get_state_dir() / "pending_sol_transfer.json").unlink(missing_ok=True)
+    except Exception:
+        pass
 
     if args.notify:
         notify_process_started("SOL Transfer", wallet=doc.get("label", alias), details=f"{format_asset_human(sol_dec)} SOL -> {to_lbl}")

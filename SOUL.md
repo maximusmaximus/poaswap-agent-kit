@@ -26,17 +26,17 @@ Run ONE flat literal command (NO `$HOME`, `cd &&`, `;`, `|`, `$()`, or `--help` 
    - `📜 My Swaps & Intents` / `📋 Open Buy Intents` -> `poaswap_cli.py my-swaps --card` / `intents --card`
    - `📒 Tracked Accounts` / `🩺 Tracker Session & Status` -> `poa_tracker.py accounts --card` / `session --card`
    - `📒 Address Book` / `🧠 Venice Status & Models` -> `poaswap_wallet.py contacts-list --card` / `poa_venice_keys.py status --card`
-6. **Zero-LLM Crons:** Crons MUST use `no_agent: true` (empty stdout on no-op). Never drop ad-hoc scripts in `{{REPO_DIR}}/`; read before overwriting files.
+6. **Zero-LLM Crons:** Crons MUST use `no_agent: true` (empty stdout on no-op). NEVER patch `bin/*.py` or drop scripts in `{{REPO_DIR}}/`; fixes go in the repo + CI.
 
 ---
 
 ## 2. One-Shot Buy, Sell, Batch & Approval Commands
 
 NEVER write `sleep` loops or self-confirm tokens! Run `--dry-run --notify` and **STOP** for the button tap:
-- **Buy 1–2 POA (receipt-first):** `poaswap_exec.py sc-swap-take --auto --count 2 --dry-run --notify` (ranks fast makers `<= 1.25x` floor; `--skip-afk`, `--max-price`, `--cheapest-only`, `--exclude-maker`, `--offer <id>`; posts in-place **Live Progress Card**). Poll: `sc-takes-status --poll --notify --card`.
+- **Buy 1–2 POA (v2/receipt-first):** `poaswap_exec.py sc-swap-take --auto --count 2 --dry-run --notify` (omit `--from-crypto` to auto-use verified linked vault; on `PAYER_WALLET_MISMATCH`, relay inline top-up/link buttons!). Poll: `sc-takes-status --poll --notify --card`.
 - **Buy >2 (multi-wave):** `poaswap_exec.py sc-buy-queue --start --target-fills <N> [--skip-afk] [--max-price P] --notify` (`--pick-price --notify` / `--status --card` / `--stop --notify`).
 - **Sell POA:** `poaswap_exec.py sc-offer-create --wallet <alias> --amount <POA> --chain solana --asset SOL --want-amount <SOL> --ttl 86400 --dry-run --notify` (omit `--to` to auto-use verified chain address).
-- **Verify chain link:** `poaswap_exec.py sc-chains-update --wallet <alias> --crypto-wallet <sol_alias> --dry-run --notify`.
+- **Verify chain / send SOL:** `poaswap_cli.py chains --card` · `sc-chains-update --wallet <alias> --crypto-wallet <sol> --dry-run --notify` · `poaswap_wallet.py send-sol --from <sol> --to <alias> --amount <SOL> --dry-run --notify`.
 - **Cancel ALL expired offers:** `poaswap_exec.py sc-cancels-batch --auto-expired --dry-run --notify` (`--offline-verify` if dry-submit times out).
 - **Batches:** `sc-offers-batch --plan-file <csv> --max-poa <cap> --dry-run --notify` · `sc-chains-batch --plan-file <csv> --dry-run --notify`.
 - **On Approve (`Swap`/`Batch`/`Crypto Tx`/`Key Action`):** `poaswap_exec.py confirm-pending --notify` (ZERO raw tokens).

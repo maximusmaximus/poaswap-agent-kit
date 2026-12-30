@@ -675,6 +675,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_ns = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_vault["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value={"slot": 0, "seed": "poaswap-nonce-0", "nonce_account": nonce_acc, "exists": False, "initialized": False, "nonce_hash": None, "lamports": 0}), \
                      mock.patch.object(poaswap_wallet, "sol_rpc", return_value=535600), \
@@ -694,6 +695,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_dry = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_vault["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda p, **kw: sent_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
@@ -719,6 +721,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_reg = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_vault["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
@@ -1008,6 +1011,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, {"pairs": [{"asset": "SOL", "chain": "solana", "asks": book_asks}]}) if p == "/book" else (200, {"fills": []})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", side_effect=_inspect_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": buyer_sol["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda p, **kw: sent_presets.append((p, kw.get("text", ""))) or {"ok": True}), \
@@ -1421,6 +1425,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_d = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": buyer_sol["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}), \
@@ -1434,6 +1439,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_c = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": buyer_sol["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
@@ -1619,6 +1625,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_d = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_w["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}), \
@@ -1645,6 +1652,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_fail = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_w["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
@@ -1677,6 +1685,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 buf_ok = io.StringIO()
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value=live_offer), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_w["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "rest_post", return_value=(200, {"ok": True})), \
@@ -1875,6 +1884,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, jump_book) if p == "/book" else (200, {"fills": []})), \
                      mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, jump_swaps)), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_w["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "send_preset", side_effect=lambda *a, **kw: sent_presets.append((a, kw)) or {"ok": True}):
@@ -1932,6 +1942,7 @@ class TestProofNormalizationAndZeroDayCli(unittest.TestCase):
                 with mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "ok", {})), \
                      mock.patch.object(poaswap_exec, "rest_get", side_effect=lambda p, params=None: (200, fair_book) if p == "/book" else (200, {"fills": []})), \
                      mock.patch.object(poaswap_exec, "_fetch_live_swaps_by_id", return_value=(200, fair_swaps)), \
+                     mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={"ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_w["address"], "verified": True}), \
                      mock.patch.object(poaswap_wallet, "fetch_sol_balances", return_value={"ok": True, "lamports": 58_000_000, "sol": "0.058"}), \
                      mock.patch.object(poaswap_wallet, "sol_fetch_durable_nonce", return_value=ready_nonce), \
                      mock.patch.object(poaswap_exec, "send_preset", return_value={"ok": True}):

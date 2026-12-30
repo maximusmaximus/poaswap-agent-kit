@@ -2760,6 +2760,8 @@ def _inspect_live_offer_for_take(
                             },
                             "expires_ts": int(a.get("exp") or a.get("expires_ts") or 0),
                             "takes": {"pending": 0},
+                            **({"v": int(a["v"])} if a.get("v") is not None else {}),
+                            **({"release": str(a.get("release_mode") or a.get("release"))} if (a.get("release_mode") or a.get("release")) else {}),
                         }
                         c_sw = 200
                         break
@@ -2812,7 +2814,11 @@ def _inspect_live_offer_for_take(
     if swap_ver == 0:
         c_tx, tx_doc, _ = http_request_json("GET", f"{MINEPOA_BASE}/api/explorer/tx/{oid}", timeout=6.0)
         if c_tx == 200 and isinstance(tx_doc, dict):
-            body_tx = tx_doc.get("tx") if isinstance(tx_doc.get("tx"), dict) else tx_doc
+            body_tx = (
+                tx_doc.get("tx")
+                if isinstance(tx_doc.get("tx"), dict)
+                else (tx_doc.get("body") if isinstance(tx_doc.get("body"), dict) else tx_doc)
+            )
             if int(body_tx.get("v") or 1) == 2:
                 swap_ver = 2
                 release_mode = str(body_tx.get("release") or "attested").lower()
@@ -3255,13 +3261,129 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         raise ValueError("All offers in a single sc-swap-take must use the same payment chain.")
     pay_chain = next(iter(chains_seen))
     crypto_kind = "solana" if pay_chain == "solana" else "evm"
-    c_alias, c_doc = load_crypto_wallet(getattr(args, "from_crypto", None), chain=crypto_kind)
-    allow_recent_bh = bool(getattr(args, "allow_recent_blockhash", False)) or all_v2
-
-    # Balance & durable nonce preflight
+    req_from_crypto = (getattr(args, "from_crypto", None) or "").strip() or None
     total_want_dec = sum(Decimal(o["want_amount"]) for o in offers_info)
     total_poa_m = sum(parse_poa_to_micros(o["poa_locked"], allow_zero=False) for o in offers_info)
     total_recv_m = sum(parse_poa_to_micros(o["taker_receives_poa"], allow_zero=False) for o in offers_info)
+
+    # Verified payer-chain preflight: minepoa rejects any Swap v2/v1 payment not sent FROM the taker's verified address.
+    vinfo = resolve_verified_payout_address(wallet["address"], pay_chain)
+    ver_addr = str(vinfo.get("addr") or "").strip() if vinfo.get("ok") else ""
+    ver_ok = bool(vinfo.get("ok") and vinfo.get("verified") and ver_addr)
+    ver_alias = _find_vault_crypto_alias_by_addr(ver_addr, vinfo.get("chain_key") or pay_chain) if ver_ok else None
+
+    if req_from_crypto is None and ver_alias:
+        c_alias, c_doc = load_crypto_wallet(ver_alias, chain=crypto_kind)
+    else:
+        c_alias, c_doc = load_crypto_wallet(req_from_crypto, chain=crypto_kind)
+
+    if vinfo.get("ok"):
+        if not ver_ok:
+            err_unv = (
+                f"Wallet '{alias}' has no verified {pay_chain} address linked on minepoa.com/api/chains "
+                f"(swaps must pay FROM a verified address; 0 funds spent)."
+            )
+            out_unv = {
+                "ok": False,
+                "code": "PAYER_CHAIN_UNVERIFIED",
+                "wallet": alias,
+                "chain": pay_chain,
+                "requested_crypto_wallet": c_alias,
+                "requested_address": c_doc["address"],
+                "error": err_unv,
+            }
+            if getattr(args, "notify", False):
+                cb_link = f"psw:link_chain:{alias}:{c_alias}"
+                rows_unv: List[List[Dict[str, str]]] = []
+                if len(cb_link.encode("utf-8")) <= 64:
+                    rows_unv.append([{"text": f"🔗 Link {alias} -> {c_alias}", "callback_data": cb_link}])
+                rows_unv.append([{"text": "🔄 Live Status", "callback_data": "psw:live_status"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}])
+                tg_u = send_inline(
+                    f"⚠️ {alias} Not Verified on {pay_chain.title()}\n"
+                    f"• Swaps must pay FROM your verified {pay_chain} address (0 funds spent).\n"
+                    f"• Tap below to stage linking {alias} -> {c_alias} ({short_id(c_doc['address'], 6, 4)}):",
+                    rows_unv,
+                )
+                out_unv["telegram_sent"] = bool((tg_u or {}).get("ok"))
+            print(json.dumps(out_unv, indent=2))
+            return 2
+
+        addr_match = (c_doc["address"] == ver_addr) if pay_chain == "solana" else (c_doc["address"].lower() == ver_addr.lower())
+        if not addr_match:
+            from_bal_s = "?"
+            ver_bal_s = "?"
+            rec_topup_s: Optional[str] = None
+            can_topup = False
+            if pay_chain == "solana":
+                try:
+                    fb = fetch_sol_balances(c_doc["address"])
+                    vb = fetch_sol_balances(ver_addr)
+                    have_from_l = int(fb.get("lamports") or 0)
+                    have_ver_l = int(vb.get("lamports") or 0)
+                    from_bal_s = f"{format_asset_human(fb.get('sol'))} SOL"
+                    ver_bal_s = f"{format_asset_human(vb.get('sol'))} SOL"
+                    # Need exact swap payment + 0.005 SOL buffer for Solana fees/rent
+                    need_ver_l = sum(decimal_to_atomic(o["want_amount"], 9) for o in offers_info) + 5_000_000
+                    short_l = max(0, need_ver_l - have_ver_l)
+                    if short_l > 0 and ver_alias and have_from_l >= short_l + 5_000:
+                        # Round up slightly to nearest 0.0001 SOL for clean human button text
+                        step_l = 100_000
+                        topup_l = ((short_l + step_l - 1) // step_l) * step_l
+                        if have_from_l >= topup_l + 5_000:
+                            rec_topup_s = format_asset_human(Decimal(topup_l) / Decimal(10**9))
+                            can_topup = True
+                except Exception:
+                    pass
+            ver_lbl = f"{ver_alias} ({short_id(ver_addr, 6, 4)})" if ver_alias else short_id(ver_addr, 6, 4)
+            err_mm = (
+                f"Payer mismatch: '{alias}' is verified for {ver_lbl} ({ver_bal_s}), "
+                f"NOT '{c_alias}' ({short_id(c_doc['address'], 6, 4)}, {from_bal_s}). "
+                f"Minepoa rejects payments from an unverified address (0 funds spent)."
+            )
+            out_mm: Dict[str, Any] = {
+                "ok": False,
+                "code": "PAYER_WALLET_MISMATCH",
+                "wallet": alias,
+                "chain": pay_chain,
+                "verified_crypto_wallet": ver_alias,
+                "verified_address": ver_addr,
+                "verified_balance": ver_bal_s,
+                "requested_crypto_wallet": c_alias,
+                "requested_address": c_doc["address"],
+                "requested_balance": from_bal_s,
+                "recommended_topup_sol": rec_topup_s,
+                "error": err_mm,
+            }
+            if getattr(args, "notify", False):
+                rows_mm: List[List[Dict[str, str]]] = []
+                if can_topup and rec_topup_s and ver_alias:
+                    cb_top = f"psw:topup:{c_alias}:{ver_alias}:{rec_topup_s}"
+                    if len(cb_top.encode("utf-8")) <= 64:
+                        rows_mm.append([{"text": f"◎ Stage {rec_topup_s} SOL -> {ver_alias}", "callback_data": cb_top}])
+                cb_link = f"psw:link_chain:{alias}:{c_alias}"
+                if len(cb_link.encode("utf-8")) <= 64:
+                    rows_mm.append([{"text": f"🔗 Link {alias} -> {c_alias}", "callback_data": cb_link}])
+                rows_mm.append([{"text": "🔄 Live Status", "callback_data": "psw:live_status"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}])
+                top_tip = (
+                    f"\n• Fastest: move {rec_topup_s} SOL from {c_alias} -> {ver_alias} (~1s finality), then re-run buy."
+                    if (can_topup and rec_topup_s and ver_alias)
+                    else ""
+                )
+                tg_mm = send_inline(
+                    f"⚠️ Wallet-Link Mismatch ({alias} · 0 funds spent)\n"
+                    f"• Verified payer for {alias}: {ver_lbl} · {ver_bal_s}\n"
+                    f"• Requested vault: {c_alias} ({short_id(c_doc['address'], 6, 4)}) · {from_bal_s}\n"
+                    f"• Lot(s): {format_poa_human(format_micros_to_poa(total_recv_m))} POA for {format_asset_human(total_want_dec)} {offers_info[0]['want_asset']}{top_tip}\n\n"
+                    f"Choose a fix (stages approval card, 0 funds spent):",
+                    rows_mm,
+                )
+                out_mm["telegram_sent"] = bool((tg_mm or {}).get("ok"))
+            print(json.dumps(out_mm, indent=2))
+            return 2
+
+    allow_recent_bh = bool(getattr(args, "allow_recent_blockhash", False)) or all_v2
+
+    # Balance & durable nonce preflight
     slot_assignments: List[Optional[int]] = [None] * len(offers_info)
     bal_human = "?"
 
@@ -3271,7 +3393,65 @@ def cmd_sc_swap_take(args: argparse.Namespace) -> int:
         bal_human = f"{format_asset_human(bal.get('sol'))} SOL"
         need_lamports = sum(decimal_to_atomic(o["want_amount"], 9) for o in offers_info) + (5000 * len(offers_info))
         if have_lamports < need_lamports:
-            print(json.dumps({"ok": False, "code": "INSUFFICIENT_SOL", "have_lamports": have_lamports, "need_lamports": need_lamports, "error": f"Need {format_asset_human(Decimal(need_lamports)/Decimal(10**9))} SOL, vault '{c_alias}' has {bal_human}."}, indent=2))
+            donor_alias: Optional[str] = None
+            donor_bal_s = ""
+            topup_s: Optional[str] = None
+            try:
+                from poaswap_wallet import load_crypto_index
+                need_with_buf = sum(decimal_to_atomic(o["want_amount"], 9) for o in offers_info) + 5_000_000
+                short_l = max(0, need_with_buf - have_lamports)
+                step_l = 100_000
+                topup_l = ((short_l + step_l - 1) // step_l) * step_l
+                for d_alias, d_meta in (load_crypto_index().get("wallets") or {}).items():
+                    if not isinstance(d_meta, dict) or d_alias == c_alias or str(d_meta.get("chain") or "").lower() != "solana":
+                        continue
+                    d_addr = str(d_meta.get("address") or "").strip()
+                    if not d_addr:
+                        continue
+                    db = fetch_sol_balances(d_addr)
+                    dl = int(db.get("lamports") or 0)
+                    if dl >= topup_l + 5_000:
+                        donor_alias = str(d_alias)
+                        donor_bal_s = f"{format_asset_human(db.get('sol'))} SOL"
+                        topup_s = format_asset_human(Decimal(topup_l) / Decimal(10**9))
+                        break
+            except Exception:
+                pass
+            err_sol = f"Need {format_asset_human(Decimal(need_lamports)/Decimal(10**9))} SOL, verified vault '{c_alias}' has {bal_human}."
+            out_ins: Dict[str, Any] = {
+                "ok": False,
+                "code": "INSUFFICIENT_SOL",
+                "wallet": alias,
+                "crypto_wallet": c_alias,
+                "have_lamports": have_lamports,
+                "need_lamports": need_lamports,
+                "donor_wallet": donor_alias,
+                "recommended_topup_sol": topup_s,
+                "error": err_sol,
+            }
+            if getattr(args, "notify", False):
+                rows_ins: List[List[Dict[str, str]]] = []
+                if donor_alias and topup_s:
+                    cb_t = f"psw:topup:{donor_alias}:{c_alias}:{topup_s}"
+                    if len(cb_t.encode("utf-8")) <= 64:
+                        rows_ins.append([{"text": f"◎ Stage {topup_s} SOL: {donor_alias} -> {c_alias}", "callback_data": cb_t}])
+                    cb_l = f"psw:link_chain:{alias}:{donor_alias}"
+                    if len(cb_l.encode("utf-8")) <= 64:
+                        rows_ins.append([{"text": f"🔗 Link {alias} -> {donor_alias}", "callback_data": cb_l}])
+                rows_ins.append([{"text": "🔄 Live Status", "callback_data": "psw:live_status"}, {"text": "❌ Cancel", "callback_data": "psw:cancel"}])
+                donor_line = (
+                    f"\n• Available in {donor_alias}: {donor_bal_s} — tap below to stage top-up (+0.005 SOL buffer):"
+                    if (donor_alias and topup_s)
+                    else "\n• Fund the verified vault first, then tap Buy again."
+                )
+                tg_ins = send_inline(
+                    f"⚠️ Verified Vault Low on SOL ({alias} · 0 funds spent)\n"
+                    f"• Verified vault: {c_alias} ({short_id(c_doc['address'], 6, 4)}) · {bal_human}\n"
+                    f"• Need: {format_asset_human(Decimal(need_lamports)/Decimal(10**9))} SOL for {format_poa_human(format_micros_to_poa(total_recv_m))} POA{donor_line}",
+                    rows_ins,
+                )
+                out_ins["telegram_sent"] = bool((tg_ins or {}).get("ok"))
+            print(json.dumps(out_ins, indent=2))
             return 2
         if not allow_recent_bh:
             busy_slots = {
@@ -4410,6 +4590,18 @@ def cmd_confirm_pending(args: argparse.Namespace) -> int:
                 notify=notify,
             )
         )
+    if op == "sol_transfer":
+        from poaswap_wallet import cmd_send_sol
+        return cmd_send_sol(
+            argparse.Namespace(
+                from_alias=doc.get("from_alias"),
+                to=doc["to"],
+                amount=str(doc["amount"]),
+                dry_run=False,
+                confirm=doc["confirm_token"],
+                notify=notify,
+            )
+        )
     if op == "sc_swap_offer":
         return cmd_sc_offer_create(
             argparse.Namespace(
@@ -5000,7 +5192,7 @@ def main() -> int:
     p_cpb.add_argument(
         "--op",
         default=None,
-        choices=["sc_cancels_batch", "sc_offers_batch", "sc_chains_batch", "sc_swap_take", "sc_take_complete", "sol_nonce_init", "sc_swap_offer", "sc_chains_update", "poaswap_intent_post"],
+        choices=["sc_cancels_batch", "sc_offers_batch", "sc_chains_batch", "sc_swap_take", "sc_take_complete", "sol_nonce_init", "sol_transfer", "sc_swap_offer", "sc_chains_update", "poaswap_intent_post"],
     )
     p_cpb.add_argument("--delay", type=float, default=0.5)
     p_cpb.add_argument("--notify", action="store_true")

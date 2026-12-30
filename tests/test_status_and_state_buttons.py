@@ -401,6 +401,110 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertIn(b"<!-- UPSTREAM-SYNC:START -->", soul_raw)
         self.assertIn(b"<!-- UPSTREAM-SYNC:END -->", soul_raw)
         self.assertIn(b"poaswap_status.py", soul_raw)
+        self.assertIn(b"PAYER_WALLET_MISMATCH", soul_raw)
+
+    def test_explorer_body_v2_detection_and_payer_mismatch_preflight(self):
+        import argparse
+        import contextlib
+        import io
+        import poaswap_wallet
+
+        oid = "d" * 64
+        now_s = int(time.time())
+        swap_row = {
+            "offer_id": oid,
+            "state": "open",
+            "maker": "poa1SyntheticMaker",
+            "poa_locked": "100000000.000000",
+            "fee": {"taker_receives_poa": "99000000.000000"},
+            "want": {"chain": "solana", "asset": "SOL", "amount": "0.23", "to": "So11111111111111111111111111111111111111112"},
+            "expires_ts": now_s + 36000,
+        }
+        explorer_body_doc = {
+            "id": oid,
+            "type": "swap-offer",
+            "body": {"type": "swap-offer", "v": 2, "release": "attested"},
+        }
+
+        def _fake_http(method, url, body=None, timeout=10.0):
+            if url.endswith(f"/api/swaps/{oid}"):
+                return 200, swap_row, {}
+            if url.endswith(f"/api/explorer/tx/{oid}"):
+                return 200, explorer_body_doc, {}
+            if url.endswith(f"/api/swap-v2-intents/{oid}"):
+                return 200, [], {}
+            return 404, {}, {}
+
+        with mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_http):
+            info = poaswap_exec._inspect_live_offer_for_take(oid)
+        self.assertEqual(info["swap_version"], 2)
+        self.assertEqual(info["release"], "attested")
+
+        sent_cards = []
+        sol_main_doc = {"chain": "solana", "address": "11111111111111111111111111111111", "label": "SOL Main"}
+        sol_01_addr = "SysvarRent111111111111111111111111111111111"
+
+        def _fake_load_crypto(alias=None, chain=None):
+            return ("sol-main", sol_main_doc) if alias in (None, "sol-main") else ("sol-01", {"chain": "solana", "address": sol_01_addr, "label": "SOL 01"})
+
+        def _fake_sol_bal(addr):
+            return {"ok": True, "lamports": 1_000_000_000, "sol": "1"} if addr == sol_main_doc["address"] else {"ok": True, "lamports": 0, "sol": "0"}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(poaswap_exec, "load_wallet", return_value=("k01", {"address": "poa1SyntheticTaker"})),
+            mock.patch.object(poaswap_exec, "list_sc_takes", return_value=[]),
+            mock.patch.object(poaswap_exec, "preflight_write_safety", return_value=(True, "OK_V2", {})),
+            mock.patch.object(poaswap_exec, "_inspect_live_offer_for_take", return_value={
+                "offer_id": oid,
+                "maker": "poa1SyntheticMaker",
+                "poa_locked": "39000000.000000",
+                "taker_receives_poa": "38610000.000000",
+                "want_chain": "solana",
+                "want_asset": "SOL",
+                "want_amount": "0.0858",
+                "want_to": "So11111111111111111111111111111111111111112",
+                "expires_ts": now_s + 36000,
+                "swap_version": 2,
+                "release": "attested",
+            }),
+            mock.patch.object(poaswap_exec, "resolve_verified_payout_address", return_value={
+                "ok": True, "source": "minepoa_chains", "chain_key": "solana", "addr": sol_01_addr, "verified": True,
+            }),
+            mock.patch.object(poaswap_exec, "_find_vault_crypto_alias_by_addr", return_value="sol-01"),
+            mock.patch.object(poaswap_exec, "send_inline", side_effect=lambda t, r, **kw: sent_cards.append((t, r)) or {"ok": True}),
+            mock.patch.object(poaswap_wallet, "load_crypto_wallet", side_effect=_fake_load_crypto),
+            mock.patch.object(poaswap_wallet, "fetch_sol_balances", side_effect=_fake_sol_bal),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = poaswap_exec.cmd_sc_swap_take(argparse.Namespace(
+                offer=oid, auto=False, pair="SOL-solana", count=1, max_price=None,
+                cheapest_only=False, exclude_maker=None, include_voided_makers=False,
+                skip_afk=False, wallet="k01", from_crypto="sol-main",
+                nonce_slot=None, allow_recent_blockhash=False, dry_run=True, confirm=None, notify=True,
+            ))
+        self.assertEqual(rc, 2)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["code"], "PAYER_WALLET_MISMATCH")
+        self.assertEqual(payload["recommended_topup_sol"], "0.0908")
+        cbs = [b["callback_data"] for r in sent_cards[0][1] for b in r]
+        self.assertIn("psw:topup:sol-main:sol-01:0.0908", cbs)
+        self.assertIn("psw:link_chain:k01:sol-main", cbs)
+
+        mod = _load_inline_plugin()
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"POASWAP_HOME": td}):
+            (Path(td) / "pending_sol_transfer.json").write_text(
+                json.dumps({"op": "sol_transfer", "confirm_token": "psw1_tok", "expires_at": now_s + 600}),
+                encoding="utf-8",
+            )
+            self.assertEqual(mod._resolve_confirm_op("crypto"), "sol_transfer")
+            self.assertIn("sol_transfer", mod._NON_RETRYABLE_BROADCAST_OPS)
+            with mock.patch.object(poaswap_wallet, "cmd_send_sol", return_value=0) as m_send:
+                r_top = mod._execute_psw_action("psw:topup:sol-main:sol-01:0.0908")
+            self.assertTrue(r_top["ok"])
+            self.assertTrue(m_send.called)
+        self.assertIn("psw:topup:", mod._MUTATING_PREFIXES)
+        self.assertIn("psw:link_chain:", mod._MUTATING_PREFIXES)
 
 
 if __name__ == "__main__":
