@@ -447,6 +447,8 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
     manual_resign_needed: List[Dict[str, Any]] = []
     auto_resigned_wallets: set[str] = set()
     auto_resigned_count = 0
+    auto_resign_posted_this_tick = False
+    v2_backoff_until = int(q.get("v2_resign_backoff_until") or 0)
     voided = 0
     swaps = q.get("swaps") or {}
     now_s = int(time.time())
@@ -480,31 +482,48 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
                 attempts = int(t.get("auto_resign_attempts") or 0)
                 last_try = int(t.get("last_auto_resign_ts") or 0)
                 if attempts < 3:
-                    # Auto-heal silently (0 extra SOL, 1 per wallet per tick, 180s cooldown)
+                    # Global 429 backoff + max 1 auto-resign POST per tick so we never re-trip minepoa rate limits
+                    if auto_resign_posted_this_tick or now_s < v2_backoff_until:
+                        continue
                     if w_key in auto_resigned_wallets or (last_try and now_s - last_try < 180):
                         continue
+                    auto_resign_posted_this_tick = True
                     r_auto = resign_sc_take_v2(t, dry_run=False)
                     t["last_auto_resign_ts"] = now_s
+                    if w_key:
+                        auto_resigned_wallets.add(w_key)
                     if r_auto.get("ok"):
                         t["auto_resign_attempts"] = attempts + 1
                         t["v2_resign_notified"] = False
+                        t["last_auto_resign_error"] = None
                         save_sc_take(t)
-                        if w_key:
-                            auto_resigned_wallets.add(w_key)
+                        q.pop("v2_resign_backoff_until", None)
+                        q.pop("v2_resign_backoff_step", None)
+                        v2_backoff_until = 0
                         auto_resigned_count += 1
                         continue
                     err_auto = str(r_auto.get("error") or r_auto.get("code") or "resign failed")[:180]
                     code_auto = str(r_auto.get("code") or "").upper()
                     http_auto = int(r_auto.get("http_status") or 0)
                     err_low = err_auto.lower()
+                    is_rl = http_auto == 429 or "rate limit" in err_low or "too many" in err_low
                     is_transient = (
-                        code_auto == "UPSTREAM_UNAVAILABLE"
-                        or http_auto in (0, 429, 502, 503, 504)
-                        or any(tok in err_low for tok in ("rate limit", "too many", "timeout", "timed out", "busy", "temporar"))
+                        is_rl
+                        or code_auto == "UPSTREAM_UNAVAILABLE"
+                        or http_auto in (0, 502, 503, 504)
+                        or any(tok in err_low for tok in ("timeout", "timed out", "busy", "temporar"))
                     )
+                    if is_rl:
+                        # Exponential quiet cooldown: 15m -> 30m -> 60m (no POSTs at all while cooling)
+                        step = min(2, int(q.get("v2_resign_backoff_step") or 0))
+                        cool_s = (900, 1800, 3600)[step]
+                        v2_backoff_until = now_s + cool_s
+                        q["v2_resign_backoff_until"] = v2_backoff_until
+                        q["v2_resign_backoff_step"] = min(2, step + 1)
                     if not is_transient:
                         t["auto_resign_attempts"] = attempts + 1
                     t["last_auto_resign_error"] = err_auto
+                    t["v2_resign_retry_after"] = v2_backoff_until if is_rl else (now_s + 180)
                     save_sc_take(t)
                     if int(t.get("auto_resign_attempts") or 0) < 3 or is_transient:
                         continue
@@ -688,6 +707,8 @@ def process_sc_takes(q: Dict[str, Any]) -> Dict[str, Any]:
         "manual_resign": len(manual_resign_needed),
         "voided": voided,
     }
+    if v2_backoff_until > now_s:
+        rep_out["rate_limit_backoff_s"] = v2_backoff_until - now_s
     if wave_res:
         rep_out["wave_queue"] = wave_res
     return rep_out

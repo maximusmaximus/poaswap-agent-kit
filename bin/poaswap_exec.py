@@ -2355,8 +2355,13 @@ def render_sc_takes_progress_card(
         elif st == "v2_landed":
             age_s = max(0, now_s - int(t.get("created_at") or now_s))
             ra = int(t.get("auto_resign_attempts") or 0)
+            last_err_l = str(t.get("last_auto_resign_error") or "").lower()
+            retry_at = int(t.get("v2_resign_retry_after") or 0)
             if ra >= 3:
                 st_lbl = f"⚠️ manual re-sign needed (0 extra SOL)"
+            elif "rate limit" in last_err_l or "too many" in last_err_l:
+                wait_note = f", next ~{format_clock_hm(retry_at)}" if retry_at > now_s else ""
+                st_lbl = f"⏸️ rate-limited — cooling off{wait_note} (0 extra SOL)"
             elif ra > 0:
                 st_lbl = f"🔄 auto-resigned #{ra}/3 — awaiting receipt"
             else:
