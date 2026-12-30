@@ -368,6 +368,13 @@ def _describe_action(action: str) -> Dict[str, Any]:
             "working": "⏳ Arming multi-wave buy queue & staging Wave #1 (0 funds spent). Please wait...",
             "mutating": True,
         }
+    if action.startswith("psw:stage_of:"):
+        return {
+            "short": "Staging Selected Offer",
+            "pill": "⏳ Resolving offer & staging...",
+            "working": "⏳ Resolving offer ID on live book & staging approval card (0 funds spent)...",
+            "mutating": True,
+        }
     if action.startswith("psw:stage_rfq:"):
         return {
             "short": "Drafting Buy Intent",
@@ -808,6 +815,39 @@ def _execute_psw_action(
                 "inline_rows": q_rows,
             }
         return {"ok": False, "mode": "reply", "toast": "Queue start failed", "text": f"⚠️ Could not start wave queue: {out[:200]}", "inline_rows": None}
+
+    if action.startswith("psw:stage_of:"):
+        pref = action.split(":", 2)[2].strip()
+        res_p = poaswap_exec.resolve_offer_prefix(pref)
+        if not res_p.get("ok"):
+            return {
+                "ok": False,
+                "mode": "reply",
+                "toast": str(res_p.get("code") or "Offer unavailable"),
+                "text": f"⚠️ {res_p.get('error') or 'Offer unavailable (0 funds spent).'}",
+                "inline_rows": [[{"text": "⚡ Buy Best 2 POA", "callback_data": "psw:stage_buy2"}, {"text": "📊 Book & Price", "callback_data": "psw:book"}]],
+            }
+        full_oid = str(res_p["offer_id"])
+        rc, out = _run_captured(
+            poaswap_exec.cmd_sc_swap_take,
+            argparse.Namespace(
+                offer=full_oid, auto=False, pair="SOL-solana", count=1, max_price=None,
+                cheapest_only=False, exclude_maker=None, include_voided_makers=False,
+                skip_afk=False, wallet=None, from_crypto=None, nonce_slot=None,
+                allow_recent_blockhash=False, dry_run=True, confirm=None, notify=True,
+            ),
+        )
+        if rc == 0:
+            return {"ok": True, "mode": "restore", "toast": "⚡ Offer staged below!", "status_note": f"✅ Staged offer {full_oid[:6]}…{full_oid[-4:]} below ({_now_hms()})."}
+        parsed_o: Dict[str, Any] = {}
+        try:
+            parsed_o = json.loads(out) if out else {}
+        except Exception:
+            pass
+        if parsed_o.get("telegram_sent"):
+            return {"ok": False, "mode": "restore", "toast": "Action needed — see card below", "status_note": f"⚠️ See action card below ({parsed_o.get('code') or 'BLOCKED'}, {_now_hms()})."}
+        err_o = _clean_error_text(str(parsed_o.get("code") or ""), str(parsed_o.get("error") or out[:220] or "Unable to stage offer."))
+        return {"ok": False, "mode": "reply", "toast": "Could not stage offer", "text": f"⚠️ {err_o}", "inline_rows": None}
 
     if action.startswith("psw:stage_rfq:"):
         parts = action.split(":")

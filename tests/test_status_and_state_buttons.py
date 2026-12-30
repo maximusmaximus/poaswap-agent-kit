@@ -506,6 +506,93 @@ class TestLiveStateCollectionAndHealing(unittest.TestCase):
         self.assertIn("psw:topup:", mod._MUTATING_PREFIXES)
         self.assertIn("psw:link_chain:", mod._MUTATING_PREFIXES)
 
+    def test_book_v2_fallback_offer_prefix_and_parallel_pending_ops(self):
+        oid_a = "611d4026bc43" + "0" * 52
+        oid_b = "611d4026bc44" + "0" * 52
+        now_s = int(time.time())
+        book_doc = {
+            "pairs": [
+                {
+                    "key": "SOL|solana",
+                    "asset": "SOL",
+                    "chain": "solana",
+                    "asks": [
+                        {
+                            "id": oid_a,
+                            "poa": 39_000_000.0,
+                            "want": 0.0858,
+                            "exp": now_s + 36000,
+                            "v": 2,
+                            "release_mode": "attested",
+                            "takeable": True,
+                            "spoken_for": False,
+                            "held": False,
+                            "payout": {"state": "verified", "chain": "solana", "address": "So11111111111111111111111111111111111111112"},
+                            "maker": {"addr": "poa1SyntheticMaker"},
+                        },
+                        {
+                            "id": oid_b,
+                            "poa": 39_000_000.0,
+                            "want": 0.0858,
+                            "exp": now_s + 36000,
+                            "v": 2,
+                            "release_mode": "attested",
+                            "takeable": True,
+                            "payout": {"state": "verified", "chain": "solana", "address": "So11111111111111111111111111111111111111112"},
+                            "maker": {"addr": "poa1SyntheticMaker2"},
+                        },
+                    ],
+                }
+            ]
+        }
+
+        def _fake_503(method, url, body=None, timeout=10.0):
+            if "/api/swap-v2-intents/" in url:
+                return 200, [], {}
+            return 503, {"error": "origin busy"}, {}
+
+        with (
+            mock.patch.object(poaswap_exec, "http_request_json", side_effect=_fake_503),
+            mock.patch.object(poaswap_exec, "rest_get", return_value=(200, book_doc)),
+            mock.patch("time.sleep", return_value=None),
+        ):
+            info = poaswap_exec._inspect_live_offer_for_take(oid_a)
+        self.assertEqual(info["swap_version"], 2)
+        self.assertEqual(info["release"], "attested")
+
+        mod = _load_inline_plugin()
+        cb = "psw:stage_of:611d4026bc43"
+        self.assertLessEqual(len(cb.encode("utf-8")), 64)
+        with (
+            mock.patch.object(poaswap_exec, "rest_get", return_value=(200, book_doc)),
+            mock.patch.object(poaswap_exec, "cmd_sc_swap_take", return_value=0) as m_take,
+        ):
+            r_ok = mod._execute_psw_action(cb)
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(m_take.call_args[0][0].offer, oid_a)
+
+        with mock.patch.object(poaswap_exec, "rest_get", return_value=(200, book_doc)):
+            r_amb = mod._execute_psw_action("psw:stage_of:611d4026bc4")
+            r_miss = mod._execute_psw_action("psw:stage_of:deadbeef0000")
+        self.assertFalse(r_amb["ok"])
+        self.assertIn("matched 2", r_amb["text"])
+        self.assertFalse(r_miss["ok"])
+        self.assertIn("No live open offer", r_miss["text"])
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"POASWAP_HOME": td}):
+            (Path(td) / "pending_sol_transfer.json").write_text(
+                json.dumps({"op": "sol_transfer", "confirm_token": "psw1_sol", "expires_at": now_s + 600}),
+                encoding="utf-8",
+            )
+            (Path(td) / "pending_sc_chains.json").write_text(
+                json.dumps({"op": "sc_chains_update", "confirm_token": "psw1_ch", "expires_at": now_s + 600}),
+                encoding="utf-8",
+            )
+            self.assertEqual(mod._resolve_confirm_op("crypto"), "sol_transfer")
+            self.assertEqual(mod._resolve_confirm_op("key"), "sc_chains_update")
+        self.assertEqual(mod._describe_action(cb)["short"], "Staging Selected Offer")
+        self.assertTrue(mod._describe_action(cb)["mutating"])
+
 
 if __name__ == "__main__":
     unittest.main()

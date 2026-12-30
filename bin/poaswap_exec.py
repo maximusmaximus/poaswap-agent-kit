@@ -1885,6 +1885,43 @@ def build_rfq_fallback_callback(
     return f"psw:stage_rfq:{p_clean}:{sz}:{px_s}"[:64]
 
 
+def resolve_offer_prefix(
+    prefix: str,
+    *,
+    book_snapshot: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve a short hex offer-ID prefix (8..64 chars) against the live `poaswap.io/api/book`
+    into a full 64-hex offer ID without exceeding Telegram's 64-byte callback_data limit.
+    """
+    pref = re.sub(r"[^a-fA-F0-9]", "", str(prefix or "")).lower()
+    if len(pref) < 8:
+        return {"ok": False, "code": "INVALID_PREFIX", "error": f"Offer prefix '{prefix}' must be >= 8 hex chars."}
+    book = book_snapshot
+    if not isinstance(book, dict):
+        cb, book_cand = rest_get("/book", {})
+        if cb != 200 or not isinstance(book_cand, dict):
+            return {"ok": False, "code": "BOOK_UNAVAILABLE", "error": f"Could not fetch live /book (HTTP {cb})."}
+        book = book_cand
+    matches: List[str] = []
+    seen = set()
+    for p_blk in (book.get("pairs") or []):
+        if not isinstance(p_blk, dict):
+            continue
+        for a in (p_blk.get("asks") or []):
+            if not isinstance(a, dict):
+                continue
+            oid = str(a.get("id") or a.get("offer_id") or "").strip().lower()
+            if len(oid) == 64 and oid.startswith(pref) and oid not in seen:
+                seen.add(oid)
+                matches.append(oid)
+    if not matches:
+        return {"ok": False, "code": "OFFER_NOT_FOUND", "error": f"No live open offer starts with '{pref}'."}
+    if len(matches) > 1:
+        return {"ok": False, "code": "AMBIGUOUS_PREFIX", "matches": matches[:5], "error": f"Prefix '{pref}' matched {len(matches)} open offers — use a longer prefix."}
+    return {"ok": True, "offer_id": matches[0]}
+
+
 def _summarize_book_sellers(
     rows_book: List[Dict[str, Any]],
     *,
