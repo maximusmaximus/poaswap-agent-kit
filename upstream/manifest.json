@@ -1,9 +1,9 @@
 {
   "origin": "https://poaswap.io",
   "api_version": "1.1.25",
-  "commit": "ac8aa5b69f9b",
-  "synced_at": 1798659279,
-  "synced_date": "2026-12-30",
+  "commit": "5b1d8e0b86da",
+  "synced_at": 1798698335,
+  "synced_date": "2026-12-31",
   "route_count": 100,
   "route_keys": [
     "GET /",
@@ -154,11 +154,11 @@
     "webhook_status"
   ],
   "openapi_surface_sha256": "4e851bf737ea982b8667d17f815cfa3d8f3743edf3b77615b7e04c36816309cd",
-  "llms_sha256": "7e75820d241f155df01d7f34b8fa974de39a7113136a3177a8baa8309992ead7",
-  "llms_bytes": 36241,
+  "llms_sha256": "17172fd557af2f1749546ed7a0d4c92157d887b4d5adfb8deedd425980eb5563",
+  "llms_bytes": 50965,
   "minepoa": {
     "chain_id": "poa-mainnet-1",
-    "open_epoch": 266,
+    "open_epoch": 268,
     "engine_sha256": "382cf48597da9b347c855fb89b0b7123cc09448a566e78d29c33dc85f3f9647f",
     "params_sha256": "991dd9f98703f38bf73258565e3fdbc6268ff59aef1eff7e26c6543fa93a410c"
   }
