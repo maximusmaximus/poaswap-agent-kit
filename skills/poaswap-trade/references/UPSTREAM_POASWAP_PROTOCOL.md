@@ -1,11 +1,11 @@
 # Upstream `poaswap.io` Live Protocol Reference (Auto-Synced)
 
-- **API Version:** `1.1.25` (commit `05e26574403c` · synced `2026-12-31 19:52 UTC`)
-- **Surface:** `100` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `53,435` B (`668aabc397b9`)
-- **Swaps State:** `live` (`live=True` · open offers `44`)
+- **API Version:** `1.1.25` (commit `440239b6ff37` · synced `2027-01-01 06:57 UTC`)
+- **Surface:** `100` REST routes (`/openapi.json`) · `43` MCP tools (`https://poaswap.io/mcp`) · `llms.txt` `55,873` B (`4300828ec8b3`)
+- **Swaps State:** `live` (`live=True` · open offers `97`)
 - **Official Read-Only SDK:** `pip install poascan` / `npm i @poascan/sdk`
 - **Webhook HMAC:** `POASwap-Signature` (`t=<unix seconds>,sha256=<hex>`, signed `<t>.<raw body>`, tolerance `300s`)
-- **minepoa Pins:** engine `382cf485…647f` · params `991dd9f9…410c` (epoch `270`)
+- **minepoa Pins:** engine `382cf485…647f` · params `991dd9f9…410c` (epoch `272`)
 
 ## Zero-Day Access (Works Even Before Dedicated Wrappers Exist)
 - List live MCP tools: `{{PY_BIN}} {{REPO_DIR}}/bin/poaswap_cli.py mcp-tools`
